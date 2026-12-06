@@ -14,6 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SegmentedWalTest {
 
@@ -34,6 +35,22 @@ class SegmentedWalTest {
         if (wal != null) {
             wal.close();
         }
+    }
+
+    @Test
+    void startingAnOpenWalAgainKeepsTheExistingSegment() throws Exception {
+        WalSegment segment = wal.activeSegment();
+        wal.start();
+        assertThat(wal.activeSegment()).isSameAs(segment);
+        assertThat(wal.nextLogIndex()).isEqualTo(1L);
+    }
+
+    @Test
+    void startingAfterCloseDoesNotReopenResources() throws Exception {
+        wal.close();
+        assertThatThrownBy(() -> wal.start())
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("closed");
     }
 
     @Test
