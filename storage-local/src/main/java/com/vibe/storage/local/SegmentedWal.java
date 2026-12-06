@@ -30,6 +30,7 @@ public final class SegmentedWal implements AutoCloseable {
     private final AtomicLong nextLogIndex = new AtomicLong(1L);
     private final Map<Long, WalSegment> segments = new ConcurrentHashMap<>();
     private WalSegment activeSegment;
+    private boolean started;
     private boolean isClosed = false;
 
     public SegmentedWal(Path walDir, long maxSegmentSize, long syncIntervalMs, int maxBatchSize) {
@@ -44,8 +45,15 @@ public final class SegmentedWal implements AutoCloseable {
     }
 
     public synchronized void start() throws IOException {
+        if (isClosed) {
+            throw new StorageException("WAL is closed");
+        }
+        if (started) {
+            return;
+        }
         recoverOrInitialize();
         batcher.start();
+        started = true;
         log.info("SegmentedWal started in {} (activeSegment={}, nextIndex={})",
                 walDir, activeSegment != null ? activeSegment.segmentId() : -1, nextLogIndex.get());
     }
