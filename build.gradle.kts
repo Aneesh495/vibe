@@ -103,6 +103,14 @@ project(":server") {
         mainClass.set("com.vibe.server.VibeServerMain")
     }
 
+    extensions.configure<org.gradle.api.distribution.DistributionContainer> {
+        named("main") {
+            contents {
+                from(rootProject.file("LICENSE"))
+            }
+        }
+    }
+
     dependencies {
         "api"(project(":protocol"))
         "api"(project(":transport-nio"))
