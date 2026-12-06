@@ -31,7 +31,7 @@ bootstrap:
 
 dev:
 	@echo "=== Starting Vibe Server (Standalone WAL Mode) ==="
-	@./gradlew :server:run --args="--port 9000 --http-port 9001 --data-dir ./run/server-data"
+	@./gradlew :server:run --args="--tcp-port=9000 --ws-port=9001 --storage-dir=./run/server-data"
 
 demo:
 	@echo "=== Starting Vibe 3-Node Ratis Consensus Demo ==="
