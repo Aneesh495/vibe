@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -173,9 +174,15 @@ class DeliveryEngineTest {
         assertThat(p2.seqNumber()).isEqualTo(2L);
         assertThat(p2.senderUserId()).isEqualTo("bob-id");
 
-        // Verify metrics
+        // A transport can expose a frame before the lane finishes fanout and records metrics.
+        CountDownLatch fanoutCompleted = new CountDownLatch(1);
+        engine.lanePool().getLane(convId).execute(fanoutCompleted::countDown);
+        assertThat(fanoutCompleted.await(2, TimeUnit.SECONDS))
+                .as("delivery lane finished both fanouts")
+                .isTrue();
+
         assertThat(engine.metrics().totalDispatched()).isEqualTo(2L);
-        assertThat(engine.metrics().totalDelivered()).isGreaterThanOrEqualTo(4L); // 2 frames x 2 users
+        assertThat(engine.metrics().totalDelivered()).isEqualTo(4L); // 2 frames x 2 users
     }
 
     @Test
