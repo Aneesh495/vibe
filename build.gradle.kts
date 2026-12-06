@@ -97,6 +97,12 @@ project(":delivery") {
 }
 
 project(":server") {
+    apply(plugin = "application")
+
+    extensions.configure<JavaApplication> {
+        mainClass.set("com.vibe.server.VibeServerMain")
+    }
+
     dependencies {
         "api"(project(":protocol"))
         "api"(project(":transport-nio"))
