@@ -5,6 +5,7 @@ set -euo pipefail
 # Executes live load benchmarks and collects raw evidence logs into reports/
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${REPO_ROOT}"
 REPORTS_DIR="${REPO_ROOT}/reports"
 mkdir -p "${REPORTS_DIR}/benchmarks"
 
@@ -18,7 +19,7 @@ echo "--- 1. Running Substantive LOC Census ---"
 cat "${REPORTS_DIR}/loc-census.txt"
 
 echo "--- 2. Executing VibeLoadClient Uncoordinated Arrival Run ---"
-./gradlew :benchmarks:runLoadClient --args="10 100 2000" 2>&1 | tee "${REPORTS_DIR}/benchmarks/load-client-output.txt" || true
+./gradlew :benchmarks:runLoadClient --args="10 100 2000" 2>&1 | tee "${REPORTS_DIR}/benchmarks/load-client-output.txt"
 
 echo "--- 3. Running JMH Microbenchmark Smoke Suite ---"
 ./gradlew :benchmarks:test --tests "com.vibe.benchmarks.BenchmarkSmokeTest" 2>&1 | tee "${REPORTS_DIR}/benchmarks/jmh-smoke.txt"
