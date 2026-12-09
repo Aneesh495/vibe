@@ -16,6 +16,14 @@ public final class VibeServerMain {
     private static final Logger log = LoggerFactory.getLogger(VibeServerMain.class);
 
     public static void main(String[] args) {
+        if (Arrays.asList(args).contains("--help") || Arrays.asList(args).contains("-h")) {
+            System.out.println("Usage: server [options]");
+            System.out.println("  --mode=<standalone|replicated>  --tcp-port=<port>  --ws-port=<port>");
+            System.out.println("  --tls  --storage-dir=<path>  --node-id=<id>  --peers=<peer,...>");
+            System.out.println("  --import-legacy=<path>  -h, --help");
+            return;
+        }
+
         VibeServerConfig.Builder configBuilder = VibeServerConfig.builder();
         Path legacyImportPath = null;
 
