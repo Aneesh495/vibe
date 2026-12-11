@@ -72,17 +72,25 @@ export class VibeClient {
     );
   }
 
-  public on<K extends keyof VibeEventMap>(event: K, listener: VibeEventMap[K]): void {
+  public on<K extends keyof VibeEventMap>(event: K, listener: VibeEventMap[K]): () => void {
     if (!this.listeners[event]) {
       this.listeners[event] = [];
     }
-    this.listeners[event]!.push(listener);
+    const listeners = this.listeners[event]!;
+    listeners.push(listener);
+    let subscribed = true;
+    return () => {
+      if (!subscribed) return;
+      subscribed = false;
+      const index = listeners.indexOf(listener);
+      if (index >= 0) listeners.splice(index, 1);
+    };
   }
 
   public emit<K extends keyof VibeEventMap>(event: K, ...args: Parameters<VibeEventMap[K]>): void {
     const list = this.listeners[event];
     if (list) {
-      for (const fn of list) {
+      for (const fn of [...list]) {
         (fn as any)(...args);
       }
     }
