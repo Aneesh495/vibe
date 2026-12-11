@@ -32,3 +32,10 @@ jobs:
         working-directory: sdk-typescript
       - run: npm ci && npm run build
         working-directory: web
+
+      - name: Verify live chat updates in Chromium
+        run: |
+          npm install --no-save --package-lock=false playwright@1.65.2
+          npx playwright install chromium --only-shell
+          node --test tests/live-thread.test.mjs
+        working-directory: web
