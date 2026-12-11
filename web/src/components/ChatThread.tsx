@@ -53,6 +53,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }, 50);
   }, [conversation?.conversationId]);
 
+  useEffect(() => {
+    const conversationId = conversation?.conversationId;
+    if (!conversationId) return;
+    return client.on('message', event => {
+      if (event.conversationId === conversationId) {
+        setMessages([...client.storage.getMessages(conversationId)]);
+      }
+    });
+  }, [client, conversation?.conversationId]);
+
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if ((!input.trim() && !stagedAttachment) || !conversation || sending) return;
