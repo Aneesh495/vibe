@@ -4,6 +4,7 @@ import { FrameFlags, FrameType } from './types.js';
 export const MAGIC = 0x56494245; // "VIBE"
 export const CURRENT_VERSION = 1;
 export const HEADER_LENGTH = 24;
+const HEADER_PREFIX_LENGTH = 20;
 export const MAX_PAYLOAD_LENGTH = 16 * 1024 * 1024; // 16 MiB
 
 export interface FrameHeader {
@@ -14,6 +15,23 @@ export interface FrameHeader {
   correlationId: bigint;
   payloadLength: number;
   checksumCRC32C: number;
+}
+
+type HeaderPrefix = Omit<FrameHeader, 'checksumCRC32C'>;
+
+function writeHeaderPrefix(view: DataView, header: HeaderPrefix): void {
+  view.setUint32(0, header.magic, false);
+  view.setUint8(4, header.version);
+  view.setUint8(5, header.type);
+  view.setUint16(6, header.flags, false);
+  view.setBigInt64(8, header.correlationId, false);
+  view.setUint32(16, header.payloadLength, false);
+}
+
+function headerChecksum(header: HeaderPrefix): number {
+  const bytes = new Uint8Array(HEADER_PREFIX_LENGTH);
+  writeHeaderPrefix(new DataView(bytes.buffer), header);
+  return CRC32C.compute(bytes);
 }
 
 export class Frame {
@@ -29,28 +47,22 @@ export class Frame {
     flags = FrameFlags.NONE
   ): Frame {
     const body = payload || new Uint8Array(0);
-    const crc = body.length > 0 ? CRC32C.compute(body) : 0;
     const cid = typeof correlationId === 'number' ? BigInt(correlationId) : correlationId;
 
-    const header: FrameHeader = {
+    const header: HeaderPrefix = {
       magic: MAGIC,
       version: CURRENT_VERSION,
       type,
       flags,
       correlationId: cid,
       payloadLength: body.length,
-      checksumCRC32C: crc,
     };
 
-    return new Frame(header, body);
+    return new Frame({ ...header, checksumCRC32C: headerChecksum(header) }, body);
   }
 
   public verifyChecksum(): boolean {
-    if (this.payload.length === 0) {
-      return this.header.checksumCRC32C === 0;
-    }
-    const computed = CRC32C.compute(this.payload);
-    return computed === this.header.checksumCRC32C;
+    return this.header.checksumCRC32C === headerChecksum(this.header);
   }
 }
 
@@ -61,13 +73,8 @@ export class FrameEncoder {
     const view = new DataView(buffer);
     const uint8 = new Uint8Array(buffer);
 
-    view.setUint32(0, frame.header.magic, false);
-    view.setUint8(4, frame.header.version);
-    view.setUint8(5, frame.header.type);
-    view.setUint16(6, frame.header.flags, false);
-    view.setBigInt64(8, frame.header.correlationId, false);
-    view.setUint32(16, frame.header.payloadLength, false);
-    view.setUint32(20, frame.header.checksumCRC32C, false);
+    writeHeaderPrefix(view, frame.header);
+    view.setUint32(HEADER_PREFIX_LENGTH, frame.header.checksumCRC32C, false);
 
     if (frame.payload.length > 0) {
       uint8.set(frame.payload, HEADER_LENGTH);
@@ -111,10 +118,15 @@ export class FrameDecoder {
     const flags = view.getUint16(6, false);
     const correlationId = view.getBigInt64(8, false);
     const payloadLength = view.getUint32(16, false);
-    const checksumCRC32C = view.getUint32(20, false);
+    const checksumCRC32C = view.getUint32(HEADER_PREFIX_LENGTH, false);
 
     if (payloadLength > MAX_PAYLOAD_LENGTH) {
       throw new Error(`Payload length ${payloadLength} exceeds maximum ${MAX_PAYLOAD_LENGTH}`);
+    }
+
+    const expected = CRC32C.compute(this.buffer, 0, HEADER_PREFIX_LENGTH);
+    if (checksumCRC32C !== expected) {
+      throw new Error(`Header CRC32C mismatch on frame type 0x${type.toString(16)}: received 0x${checksumCRC32C.toString(16)}, expected 0x${expected.toString(16)}`);
     }
 
     const totalNeeded = HEADER_LENGTH + payloadLength;
@@ -135,12 +147,7 @@ export class FrameDecoder {
       checksumCRC32C,
     };
 
-    const frame = new Frame(header, payload);
-    if (!frame.verifyChecksum()) {
-      throw new Error(`CRC32C mismatch on frame type 0x${type.toString(16)}: header 0x${checksumCRC32C.toString(16)} != computed 0x${CRC32C.compute(payload).toString(16)}`);
-    }
-
-    return frame;
+    return new Frame(header, payload);
   }
 
   public reset(): void {
