@@ -111,7 +111,7 @@ export function encodeSendMessageCommand(args: SendMessageArgs): Uint8Array {
     + 16
     + 16
     + BufferUtil.stringByteLength(args.content)
-    + 1; // hasAttachment flag (0)
+    + 2; // hasAttachment and hasReplyTo flags (0)
 
   const buf = new ArrayBuffer(size);
   const view = new DataView(buf);
@@ -128,6 +128,7 @@ export function encodeSendMessageCommand(args: SendMessageArgs): Uint8Array {
   offset = BufferUtil.writeUUID(view, offset, args.conversationId);
   offset = BufferUtil.writeString(view, offset, args.content);
   view.setUint8(offset++, 0); // no attachment
+  view.setUint8(offset, 0); // no reply target
   return new Uint8Array(buf);
 }
 
