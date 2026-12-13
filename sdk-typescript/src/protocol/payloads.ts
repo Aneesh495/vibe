@@ -134,20 +134,16 @@ export interface CommandPayload {
   body: Uint8Array;
 }
 
+const ZERO_CONVERSATION_ID = '00000000-0000-0000-0000-000000000000';
+
 export function encodeCommand(c: CommandPayload): Uint8Array {
-  const size = 1 + BufferUtil.stringByteLength(c.clientMessageId) + 1 + (c.conversationId ? 16 : 0) + BufferUtil.bytesLength(c.body);
+  const size = 2 + BufferUtil.stringByteLength(c.clientMessageId) + 16 + BufferUtil.bytesLength(c.body);
   const buf = new ArrayBuffer(size);
   const view = new DataView(buf);
-  let offset = 0;
-  view.setUint8(offset++, c.commandType);
-  offset = BufferUtil.writeString(view, offset, c.clientMessageId);
-  if (c.conversationId) {
-    view.setUint8(offset++, 1);
-    offset = BufferUtil.writeUUID(view, offset, c.conversationId);
-  } else {
-    view.setUint8(offset++, 0);
-  }
-  offset = BufferUtil.writeBytes(view, offset, c.body);
+  view.setUint16(0, c.commandType, false);
+  let offset = BufferUtil.writeString(view, 2, c.clientMessageId);
+  offset = BufferUtil.writeUUID(view, offset, c.conversationId ?? ZERO_CONVERSATION_ID);
+  BufferUtil.writeBytes(view, offset, c.body);
   return new Uint8Array(buf);
 }
 
