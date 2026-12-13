@@ -72,12 +72,12 @@ export interface HandshakePayload {
 }
 
 export function encodeHandshake(h: HandshakePayload): Uint8Array {
-  const size = 2 + BufferUtil.stringByteLength(h.clientVersionString) + BufferUtil.stringByteLength(h.deviceId) + 4;
+  const size = 4 + BufferUtil.stringByteLength(h.clientVersionString) + BufferUtil.stringByteLength(h.deviceId) + 4;
   const buf = new ArrayBuffer(size);
   const view = new DataView(buf);
   let offset = 0;
-  view.setUint16(offset, h.clientVersionNumber, false);
-  offset += 2;
+  view.setUint32(offset, h.clientVersionNumber, false);
+  offset += 4;
   offset = BufferUtil.writeString(view, offset, h.clientVersionString);
   offset = BufferUtil.writeString(view, offset, h.deviceId);
   view.setUint32(offset, h.flags, false);
