@@ -141,6 +141,27 @@ class DomainStateMachineTest {
         assertThat(res.errorCode()).isEqualTo(ErrorCode.DOMAIN_USER_BLOCKED);
     }
 
+    @Test
+    void testRecordedReceiptUpdatesAnExistingMember() {
+        registerTestUser("receipt-user", "user-receipt");
+        UUID conversation = UUID.randomUUID();
+        assertThat(stateMachine.apply(new CreateConversationCommand(
+                UUID.randomUUID(), 10L, "user-receipt", "dev-a", "create-group",
+                conversation, ConversationType.GROUP, "Receipts", List.of("user-receipt"))).isSuccess()).isTrue();
+        var message = stateMachine.apply(new SendMessageCommand(
+                UUID.randomUUID(), 11L, "user-receipt", "dev-a", "message",
+                UUID.randomUUID(), conversation, "A local sample message", null));
+        assertThat(message.isSuccess()).isTrue();
+
+        var receipt = new AcknowledgeReceiptCommand(
+                UUID.randomUUID(), 12L, "user-receipt", "dev-a", "receipt",
+                conversation, (byte) 2, message.assignedSeq());
+        var saved = DomainCommandCodec.decode(receipt.encode());
+        assertThat(stateMachine.apply(saved).isSuccess()).isTrue();
+        assertThat(stateMachine.getConversation(conversation).getMember("user-receipt").lastReadSeq())
+                .isEqualTo(message.assignedSeq());
+    }
+
     private void registerTestUser(String username, String userId) {
         stateMachine.apply(new RegisterUserCommand(
                 UUID.randomUUID(), System.currentTimeMillis(), userId, "dev", "reg-" + userId,
