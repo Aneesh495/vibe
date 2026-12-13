@@ -99,6 +99,10 @@ public final class DomainStateMachine {
     }
 
     private CommandExecutionResult dispatch(DomainCommand command) {
+        // Receipt records are internal commands, not public COMMAND frame types.
+        if (command instanceof AcknowledgeReceiptCommand receipt) {
+            return handleAcknowledgeReceipt(receipt);
+        }
         return switch (command.type()) {
             case REGISTER_USER -> handleRegisterUser((RegisterUserCommand) command);
             case UPDATE_PROFILE -> handleUpdateProfile((UpdateProfileCommand) command);
@@ -114,12 +118,7 @@ public final class DomainStateMachine {
             case DELETE_MESSAGE -> handleDeleteMessage((DeleteMessageCommand) command);
             case ADD_REACTION -> handleAddReaction((AddReactionCommand) command);
             case REMOVE_REACTION -> handleRemoveReaction((RemoveReactionCommand) command);
-            default -> {
-                if (command instanceof AcknowledgeReceiptCommand ackCmd) {
-                    yield handleAcknowledgeReceipt(ackCmd);
-                }
-                yield CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT, "Unknown command");
-            }
+            default -> CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT, "Unknown command");
         };
     }
 
