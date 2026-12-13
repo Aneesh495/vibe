@@ -1,3 +1,4 @@
+import bcrypt from 'bcryptjs';
 import { Frame } from '../protocol/frame.js';
 import {
   AuthResultPayload,
@@ -138,6 +139,12 @@ export class VibeClient {
   }
 
   public async register(username: string, password: string, displayName: string, bio = '', avatarUrl = ''): Promise<AuthResultPayload> {
+    if (bcrypt.truncates(password)) {
+      throw new RangeError('Registration passwords must not exceed 72 UTF-8 bytes.');
+    }
+    const salt = await bcrypt.genSalt(10);
+    // The Java SDK/server use jBCrypt's v2a format. Generate the same variant.
+    const passwordHash = await bcrypt.hash(password, '$2a$' + salt.slice(4));
     const clientMsgId = `reg-${Math.random().toString(36).substring(2, 9)}`;
     const userId = `u-${Math.random().toString(36).substring(2, 9)}`;
     const cmdBody = encodeRegisterUserCommand({
@@ -147,7 +154,7 @@ export class VibeClient {
       callerDeviceId: this.config.deviceId,
       clientMessageId: clientMsgId,
       username,
-      passwordHash: password,
+      passwordHash,
       displayName,
       bio,
       avatarUrl,
