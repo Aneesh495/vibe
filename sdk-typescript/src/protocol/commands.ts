@@ -82,7 +82,7 @@ export function encodeCreateConversationCommand(args: CreateConversationArgs): U
   offset = BufferUtil.writeString(view, offset, args.callerDeviceId);
   offset = BufferUtil.writeString(view, offset, args.clientMessageId);
   offset = BufferUtil.writeUUID(view, offset, args.conversationId);
-  view.setUint8(offset++, args.convType === ConversationType.DIRECT ? 0x01 : 0x02);
+  view.setUint8(offset++, args.convType === ConversationType.DIRECT ? 0x00 : 0x01);
   offset = BufferUtil.writeString(view, offset, args.title);
   view.setUint16(offset, args.memberUserIds.length, false);
   offset += 2;
