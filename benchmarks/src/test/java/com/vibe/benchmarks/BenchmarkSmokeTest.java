@@ -7,6 +7,9 @@ import org.openjdk.jmh.annotations.Fork;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import com.vibe.domain.state.CommandExecutionResult;
+import com.vibe.protocol.ErrorCode;
 
 class BenchmarkSmokeTest {
 
@@ -22,6 +25,15 @@ class BenchmarkSmokeTest {
         assertThat(measurement.time()).isGreaterThanOrEqualTo(3);
         assertThat(measurement.timeUnit()).isEqualTo(TimeUnit.SECONDS);
         assertThat(fork.value()).isGreaterThanOrEqualTo(2);
+    }
+
+    @Test
+    void testRatisBenchmarkRejectsFailedOperation() {
+        var rejected = CommandExecutionResult.failure(ErrorCode.UNKNOWN_ERROR, "synthetic failure");
+        assertThatThrownBy(() -> RatisDurabilityBenchmark.requireSuccessful(rejected))
+                .isInstanceOf(IllegalStateException.class);
+        var ok = CommandExecutionResult.success(1L, new byte[0]);
+        assertThat(RatisDurabilityBenchmark.requireSuccessful(ok)).isSameAs(ok);
     }
 
     @Test
