@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { VibeClient } from '../src/client/client.js';
-import { VibeClientStorage, type OutboxItem } from '../src/storage/storage.js';
+import { VibeClientStorage, decodeQueuedSend, type OutboxItem } from '../src/storage/storage.js';
 import { Frame } from '../src/protocol/frame.js';
 import { BufferUtil, encodeCommand } from '../src/protocol/payloads.js';
 import { encodeSendMessageCommand } from '../src/protocol/commands.js';
-import { CommandType, FrameType } from '../src/protocol/types.js';
+import { CommandType, EventType, FrameType, MessageDeliveryStatus } from '../src/protocol/types.js';
 
 const conversation = '00000000-0000-4000-8000-000000000002';
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -170,4 +170,61 @@ test('damaged conversation cache and malformed/foreign records do not discard th
   const storage = new VibeClientStorage('safe:', 'alice');
   assert.deepEqual(storage.getPendingOutbox(), [record]);
   assert.equal(storage.outboxDurable, false);
+});
+
+function deliveredEvent(messageId: string, clientId: string, content: string, seq = 42n): Frame {
+  const body = new ArrayBuffer(16 + BufferUtil.stringByteLength(clientId) +
+    BufferUtil.stringByteLength(content) + 2);
+  const view = new DataView(body);
+  let offset = BufferUtil.writeUUID(view, 0, messageId);
+  offset = BufferUtil.writeString(view, offset, clientId);
+  BufferUtil.writeString(view, offset, content);
+  const payload = new Uint8Array(body);
+  const bytes = new ArrayBuffer(16 + 8 + 16 + 2 + BufferUtil.stringByteLength('alice') +
+    8 + BufferUtil.bytesLength(payload));
+  const outer = new DataView(bytes);
+  offset = BufferUtil.writeUUID(outer, 0, conversation);
+  outer.setBigInt64(offset, seq, false);
+  offset += 8;
+  offset = BufferUtil.writeUUID(outer, offset, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee');
+  outer.setUint16(offset, EventType.MESSAGE_SENT, false);
+  offset += 2;
+  offset = BufferUtil.writeString(outer, offset, 'alice');
+  outer.setBigInt64(offset, 1234n, false);
+  BufferUtil.writeBytes(outer, offset + 8, payload);
+  return Frame.create(FrameType.CONVERSATION_EVENT, 0n, new Uint8Array(bytes));
+}
+
+test('message delivery uses inner message identity and an earlier delivery survives command result', async () => {
+  for (const eventFirst of [false, true]) {
+    installStorage();
+    const h = harness('alice');
+    await h.sdk.login('alice', 'synthetic');
+    let finish!: (frame: Frame) => void;
+    h.setReply(() => new Promise(resolve => { finish = resolve; }));
+    const sending = h.sdk.sendMessage(conversation, 'synthetic\0é');
+    await tick();
+    const pending = h.sdk.storage.getPendingOutbox()[0];
+    assert.ok(pending);
+    const decoded = decodeQueuedSend(pending, 'alice');
+    const event = deliveredEvent(decoded.messageId, pending.clientMessageId, decoded.content);
+    const receive = (h.sdk as unknown as { handleIncomingFrame(f: Frame): void }).handleIncomingFrame;
+    const ack = result(h.commands[0].header.correlationId);
+    new DataView(ack.payload.buffer, ack.payload.byteOffset, ack.payload.byteLength)
+      .setBigInt64(1, 42n, false);
+    if (eventFirst) receive.call(h.sdk, event);
+    finish(ack);
+    assert.equal(await sending, decoded.messageId);
+    if (!eventFirst) receive.call(h.sdk, event);
+
+    const rows = h.sdk.storage.getMessages(conversation);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].messageId, decoded.messageId);
+    assert.equal(rows[0].status, MessageDeliveryStatus.DELIVERED);
+    assert.equal(rows[0].seqNumber, 42n);
+    assert.equal(rows[0].content, 'synthetic\0é');
+    assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
+    receive.call(h.sdk, event);
+    assert.equal(h.sdk.storage.getMessages(conversation).length, 1);
+  }
 });
