@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import { Frame } from '../protocol/frame.js';
 import {
   AuthResultPayload,
+  BufferUtil,
   CommandPayload,
   CommandResultPayload,
   ConversationEventPayload,
@@ -375,17 +376,15 @@ export class VibeClient {
         if (!this.authReady) break;
         const event = decodeConversationEvent(frame.payload);
         if (event.eventType === EventType.MESSAGE_SENT) {
-          // Decode MessageSentEvent payload (skip messageId 16, clientMessageId string, content string)
+          // The durable event identity and original message identity are
+          // distinct. The inner UUID reconciles the optimistic message row.
           const view = new DataView(event.payload.buffer, event.payload.byteOffset, event.payload.byteLength);
-          let off = 16; // messageId
-          const len1 = view.getUint16(off, false);
-          off += 2 + len1; // clientMsgId
-          const len2 = view.getUint16(off, false);
-          off += 2;
-          const content = new TextDecoder().decode(new Uint8Array(event.payload.buffer, event.payload.byteOffset + off, len2));
+          const messageId = BufferUtil.readUUID(view, 0);
+          const clientMessageId = BufferUtil.readString(view, messageId.nextOffset);
+          const { value: content } = BufferUtil.readString(view, clientMessageId.nextOffset);
 
           this.storage.saveMessage({
-            messageId: event.eventId,
+            messageId: messageId.value,
             conversationId: event.conversationId,
             senderId: event.senderUserId,
             seqNumber: event.seqNumber,

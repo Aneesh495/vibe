@@ -192,7 +192,19 @@ export class VibeClientStorage {
   public saveMessage(msg: StoredMessage): void {
     const list = this.messages.get(msg.conversationId) || [];
     const idx = list.findIndex(m => m.messageId === msg.messageId);
-    if (idx >= 0) list[idx] = msg;
+    if (idx >= 0) {
+      const existing = list[idx];
+      // A command result may arrive after the delivery event for this message.
+      // Preserve an authoritative delivered/read row against weaker local
+      // acknowledgements, regardless of frame arrival order.
+      if ((existing.status === MessageDeliveryStatus.DELIVERED ||
+           existing.status === MessageDeliveryStatus.READ) &&
+          (msg.status === MessageDeliveryStatus.PENDING_OUTBOX ||
+           msg.status === MessageDeliveryStatus.COMMITTED)) return;
+      if (existing.status === MessageDeliveryStatus.READ &&
+          msg.status === MessageDeliveryStatus.DELIVERED) return;
+      list[idx] = msg;
+    }
     else {
       list.push(msg);
       list.sort((a, b) => Number(a.seqNumber - b.seqNumber));
