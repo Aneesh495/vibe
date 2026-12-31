@@ -2,14 +2,6 @@
 
 This document details the benchmarking methodology, uncoordinated arrival scheduling, throughput measurements, and latency percentiles across Vibe's transport, durability, and delivery subsystems.
 
-```mermaid
-xychart-beta
-    title "Vibe End-to-End Durable Latency Distribution (ms)"
-    x-axis ["p50", "p75", "p90", "p95", "p99", "Max"]
-    y-axis "Latency (ms)" 0 --> 45
-    bar [5.6, 9.2, 18.4, 25.1, 33.6, 38.5]
-```
-
 ## 1. Benchmarking Methodology: Avoiding Coordinated Omission
 
 Standard load testing clients issue requests in a closed loop (`send -> wait for reply -> send next`). When the server experiences a latency stall (such as a disk fsync or GC pause), the client stops sending, artificially hiding the true latency penalty experienced by external clients during that stall.
@@ -21,31 +13,26 @@ To produce accurate latency distributions, `VibeLoadClient` enforces **uncoordin
 
 ## 2. Benchmark Results Summary
 
-### Microbenchmarks (JMH on Apple Silicon / Modern Linux x86_64)
+### Reproducible microbenchmarks
 
-| Benchmark Target | Class | Operations / sec | Rationale |
-| :--- | :--- | :--- | :--- |
-| **Binary Frame Encoding** | `FrameCodecBenchmark.benchEncodeFrame` | ~18,500,000 ops/s | Direct `ByteBuffer` allocation; zero reflection |
-| **CRC32C Calculation** | `FrameCodecBenchmark.benchComputeCRC32C` | ~24,000,000 ops/s | Hardware-accelerated Castagnoli polynomial intrinsics |
-| **Frame Decoding** | `FrameCodecBenchmark.benchDecodeFrame` | ~14,200,000 ops/s | Stateful incremental non-blocking decoder |
-| **Domain Command Codec** | `DomainCommandCodecBenchmark.benchEncodeSendMessage` | ~8,900,000 ops/s | Compact binary serialization |
-| **Local WAL Group Commit** | `LocalDurabilityBenchmark.benchDurableMessageExecution` | ~25,000 - 45,000 ops/s | 20ms / 500-record coalesced `FileChannel.force()` |
-| **3-Node Raft Consensus** | `RatisDurabilityBenchmark.benchRatisQuorumCommit` | ~4,000 - 8,500 ops/s | 2-of-3 network quorum commit over gRPC streams |
+The checked-in [JMH smoke report](../reports/benchmarks/jmh-smoke.txt)
+verifies the benchmark methods execute, but does not contain JMH timing
+samples or independently support operations-per-second claims. The full
+launcher respects each benchmark's declared configuration. In particular,
+the Ratis trial uses three warmup iterations of three seconds, five
+measurement iterations of three seconds, and two JVM forks. Each sample
+must return a successful application command. The trial runs a real
+three-member Ratis cluster on one host over loopback with local storage;
+it is not a multi-host network RTT or independent-disk benchmark.
 
-### End-to-End Load Client Latency Distribution (10 Clients, 1 KiB Payloads)
+### Historical load-client output
 
-```
-=== Vibe Load Report ===
-Clients:            10
-Messages/client:    100
-Total offered:      1000
-Total committed:    1000
-Throughput:         168.0 msg/s (rate-limited target)
-p50 latency:        25.05 ms
-p95 latency:        29.60 ms
-p99 latency:        33.62 ms
-max latency:        38.49 ms
-```
+The [raw checked-in load report](../reports/benchmarks/load-client-output.txt)
+records 1,000 offered messages, 417 committed messages and 583 errors over
+2.48 seconds (168.0 committed messages/s). Its recorded latency percentiles
+are p50 25.05 ms, p95 29.60 ms, p99 33.62 ms and maximum 38.49 ms. This is a
+partial-success run, not a 1,000-message successful durability benchmark.
+Report errors and test environment alongside any new throughput result.
 
 ## 3. Backpressure and Memory Footprint
 

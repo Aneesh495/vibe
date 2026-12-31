@@ -20,9 +20,9 @@ import java.util.concurrent.atomic.AtomicLong;
 @BenchmarkMode(Mode.Throughput)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @State(Scope.Benchmark)
-@Warmup(iterations = 1, time = 1, timeUnit = TimeUnit.SECONDS)
-@Measurement(iterations = 2, time = 1, timeUnit = TimeUnit.SECONDS)
-@Fork(1)
+@Warmup(iterations = 3, time = 3, timeUnit = TimeUnit.SECONDS)
+@Measurement(iterations = 5, time = 3, timeUnit = TimeUnit.SECONDS)
+@Fork(2)
 public class RatisDurabilityBenchmark {
 
     private Path tempDir;
@@ -44,14 +44,14 @@ public class RatisDurabilityBenchmark {
                 UUID.randomUUID(), System.currentTimeMillis(),
                 "ratis-user", "dev-1", "reg-1", "ratisuser", "hash", "Ratis User", "", ""
         );
-        leader.executeCommand(reg, true).get(10, TimeUnit.SECONDS);
+        requireSuccessful(leader.executeCommand(reg, true).get(10, TimeUnit.SECONDS));
 
         convId = UUID.randomUUID();
         CreateConversationCommand cc = new CreateConversationCommand(
                 UUID.randomUUID(), System.currentTimeMillis(),
                 "ratis-user", "dev-1", "cc-1", convId, ConversationType.GROUP, "Ratis Conv", List.of("ratis-user")
         );
-        leader.executeCommand(cc, true).get(10, TimeUnit.SECONDS);
+        requireSuccessful(leader.executeCommand(cc, true).get(10, TimeUnit.SECONDS));
     }
 
     @TearDown(Level.Trial)
@@ -68,6 +68,15 @@ public class RatisDurabilityBenchmark {
         }
     }
 
+    // A rejected application operation is not a completed benchmark sample.
+    static CommandExecutionResult requireSuccessful(CommandExecutionResult result) {
+        if (result == null || !result.isSuccess()) {
+            throw new IllegalStateException("Ratis benchmark command failed: "
+                    + (result == null ? "null result" : result.errorCode() + ": " + result.errorMessage()));
+        }
+        return result;
+    }
+
     @Benchmark
     public CommandExecutionResult benchRatisQuorumCommit() throws Exception {
         long id = counter.incrementAndGet();
@@ -76,6 +85,6 @@ public class RatisDurabilityBenchmark {
                 "ratis-user", "dev-1", "ratis-msg-" + id,
                 UUID.randomUUID(), convId, "Benchmarking 3-node Raft consensus quorum commit", null
         );
-        return leader.executeCommand(cmd, true).get(10, TimeUnit.SECONDS);
+        return requireSuccessful(leader.executeCommand(cmd, true).get(10, TimeUnit.SECONDS));
     }
 }

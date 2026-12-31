@@ -17,9 +17,7 @@ public final class BenchmarkMain {
                 .include(WalAppendBenchmark.class.getSimpleName())
                 .include(LocalDurabilityBenchmark.class.getSimpleName())
                 .include(RatisDurabilityBenchmark.class.getSimpleName())
-                .forks(1)
-                .warmupIterations(1)
-                .measurementIterations(2)
+                // Each benchmark declares its own warmup, measurement and fork policy.
                 .build();
 
         new Runner(opt).run();
