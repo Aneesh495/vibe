@@ -228,3 +228,22 @@ test('message delivery uses inner message identity and an earlier delivery survi
     assert.equal(h.sdk.storage.getMessages(conversation).length, 1);
   }
 });
+
+test('authoritative sequence promotion reorders an existing pending message', () => {
+  const storage = new VibeClientStorage();
+  const row = (messageId: string, seqNumber: bigint, status: MessageDeliveryStatus) => ({
+    messageId, conversationId: conversation, senderId: 'synthetic',
+    seqNumber, content: messageId, timestamp: 100, status,
+  });
+  storage.saveMessage(row('pending', 0n, MessageDeliveryStatus.PENDING_OUTBOX));
+  storage.saveMessage(row('earlier', 10n, MessageDeliveryStatus.DELIVERED));
+  storage.saveMessage(row('later', 100n, MessageDeliveryStatus.DELIVERED));
+  storage.saveMessage(row('pending', 42n, MessageDeliveryStatus.DELIVERED));
+  assert.deepEqual(storage.getMessages(conversation).map(m => m.messageId),
+    ['earlier', 'pending', 'later']);
+  storage.saveMessage(row('pending', 0n, MessageDeliveryStatus.COMMITTED));
+  assert.deepEqual(storage.getMessages(conversation).map(m => m.seqNumber), [10n, 42n, 100n]);
+  storage.saveMessage(row('later', 9n, MessageDeliveryStatus.READ));
+  assert.deepEqual(storage.getMessages(conversation).map(m => m.messageId),
+    ['later', 'earlier', 'pending']);
+});
