@@ -1,4 +1,5 @@
 import { CommandType, ConversationType, MessageDeliveryStatus } from '../protocol/types.js';
+import { BufferUtil } from '../protocol/payloads.js';
 
 export interface StoredConversation {
   conversationId: string;
@@ -33,54 +34,156 @@ export interface OutboxItem {
   retryCount: number;
 }
 
+const MAX_OUTBOX_ITEMS = 128;
+const MAX_PAYLOAD_BYTES = 128 * 1024;
+const MAX_OUTBOX_JSON = 2_000_000;
+
+export interface QueuedSend {
+  callerUserId: string;
+  messageId: string;
+  conversationId: string;
+  content: string;
+}
+
+// Validate the exact supported SEND_MESSAGE envelope and body before replay.
+// A persisted object cannot select another command, caller or conversation.
+export function decodeQueuedSend(item: OutboxItem, ownerId?: string): QueuedSend {
+  if (item.commandType !== CommandType.SEND_MESSAGE || !item.conversationId ||
+      item.payload.length > MAX_PAYLOAD_BYTES) throw new Error('Invalid queued command');
+  const envelope = new Uint8Array(item.payload);
+  const v = new DataView(envelope.buffer);
+  if (v.getUint16(0, false) !== CommandType.SEND_MESSAGE) throw new Error('Invalid envelope type');
+  const outerId = BufferUtil.readString(v, 2);
+  const conv = BufferUtil.readUUID(v, outerId.nextOffset);
+  const body = BufferUtil.readBytes(v, conv.nextOffset);
+  if (body.nextOffset !== envelope.length || outerId.value !== item.clientMessageId ||
+      conv.value !== item.conversationId.toLowerCase()) throw new Error('Queued envelope mismatch');
+  const bv = new DataView(body.value.buffer);
+  if (bv.getUint16(0, false) !== CommandType.SEND_MESSAGE) throw new Error('Invalid queued body type');
+  const caller = BufferUtil.readString(bv, 26);
+  const device = BufferUtil.readString(bv, caller.nextOffset);
+  const innerId = BufferUtil.readString(bv, device.nextOffset);
+  const msg = BufferUtil.readUUID(bv, innerId.nextOffset);
+  const innerConv = BufferUtil.readUUID(bv, msg.nextOffset);
+  const content = BufferUtil.readString(bv, innerConv.nextOffset);
+  if (!caller.value || (ownerId !== undefined && caller.value !== ownerId) ||
+      innerId.value !== item.clientMessageId || innerConv.value !== conv.value ||
+      content.nextOffset + 2 !== body.value.length ||
+      bv.getUint8(content.nextOffset) !== 0 || bv.getUint8(content.nextOffset + 1) !== 0) {
+    throw new Error('Queued body mismatch');
+  }
+  return { callerUserId: caller.value, messageId: msg.value, conversationId: conv.value, content: content.value };
+}
+
 export class VibeClientStorage {
   private conversations = new Map<string, StoredConversation>();
   private messages = new Map<string, StoredMessage[]>();
   private outbox: OutboxItem[] = [];
+  private durable = false;
 
-  constructor(private readonly storagePrefix = 'vibe_') {
-    this.loadFromLocalStorage();
+  // No implicit origin-wide storage. A caller must supply an owned namespace.
+  constructor(private readonly storagePrefix: string | null = null, private readonly ownerId?: string) {
+    this.loadConversations();
+    this.loadOutbox();
   }
 
-  private loadFromLocalStorage(): void {
-    if (typeof localStorage === 'undefined') return;
+  public get outboxDurable(): boolean { return this.durable; }
+
+  private loadConversations(): void {
+    if (this.storagePrefix === null) return;
     try {
+      if (typeof localStorage === 'undefined') return;
       const convs = localStorage.getItem(`${this.storagePrefix}conversations`);
       if (convs) {
         const parsed = JSON.parse(convs);
-        for (const c of parsed) {
-          this.conversations.set(c.conversationId, {
-            ...c,
-            lastSeq: BigInt(c.lastSeq),
-          });
+        if (Array.isArray(parsed)) for (const c of parsed) {
+          this.conversations.set(c.conversationId, { ...c, lastSeq: BigInt(c.lastSeq) });
         }
       }
-    } catch (e) {
-      console.warn('Failed to load local storage:', e);
+    } catch {
+      // A damaged conversation cache is independent of queued commands.
+      this.conversations.clear();
     }
   }
 
-  private saveToLocalStorage(): void {
-    if (typeof localStorage === 'undefined') return;
+  private saveConversations(): void {
+    if (this.storagePrefix === null) return;
     try {
+      if (typeof localStorage === 'undefined') return;
       const convList = Array.from(this.conversations.values()).map(c => ({
-        ...c,
-        lastSeq: c.lastSeq.toString(),
+        ...c, lastSeq: c.lastSeq.toString(),
       }));
       localStorage.setItem(`${this.storagePrefix}conversations`, JSON.stringify(convList));
-    } catch (e) {
-      console.warn('Failed to save to local storage:', e);
+    } catch { /* The conversation cache is optional. */ }
+  }
+
+  private loadOutbox(): void {
+    if (this.storagePrefix === null) return;
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const raw = localStorage.getItem(`${this.storagePrefix}outbox-v1`);
+      if (raw && raw.length > MAX_OUTBOX_JSON) return;
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) return;
+      const seen = new Set<string>();
+      let invalid = false;
+      for (const record of parsed) {
+        if (this.outbox.length >= MAX_OUTBOX_ITEMS) { invalid = true; break; }
+        try {
+          if (!record || !Array.isArray(record.payload) || record.payload.length > MAX_PAYLOAD_BYTES ||
+              !record.payload.every((b: unknown) => typeof b === 'number' && Number.isInteger(b) && b >= 0 && b <= 255)) {
+            invalid = true;
+            continue;
+          }
+          const item: OutboxItem = {
+            clientMessageId: record.clientMessageId, commandType: record.commandType,
+            conversationId: record.conversationId, payload: new Uint8Array(record.payload),
+            createdAt: record.createdAt, retryCount: record.retryCount,
+          };
+          this.validate(item);
+          if (seen.has(item.clientMessageId)) { invalid = true; continue; }
+          seen.add(item.clientMessageId);
+          this.outbox.push(item);
+        } catch { invalid = true; }
+      }
+      this.durable = !invalid;
+    } catch {
+      this.durable = false;
     }
+  }
+
+  private validate(item: OutboxItem): void {
+    if (typeof item.clientMessageId !== 'string' || !item.clientMessageId ||
+        item.clientMessageId.length > 256 || typeof item.conversationId !== 'string' ||
+        !Number.isSafeInteger(item.createdAt) || item.createdAt < 0 ||
+        !Number.isSafeInteger(item.retryCount) || item.retryCount < 0 ||
+        !(item.payload instanceof Uint8Array)) throw new Error('Invalid outbox record');
+    decodeQueuedSend(item, this.ownerId);
+  }
+
+  private saveOutbox(): boolean {
+    this.durable = false;
+    if (this.storagePrefix === null) return false;
+    try {
+      if (typeof localStorage === 'undefined') return false;
+      const key = `${this.storagePrefix}outbox-v1`;
+      if (!this.outbox.length) localStorage.removeItem(key);
+      else {
+        const raw = JSON.stringify(this.outbox.map(item => ({ ...item, payload: Array.from(item.payload) })));
+        if (raw.length > MAX_OUTBOX_JSON) return false;
+        localStorage.setItem(key, raw);
+      }
+      this.durable = true;
+    } catch { /* Keep the in-memory queue and report failure to the caller. */ }
+    return this.durable;
   }
 
   public saveConversation(conv: StoredConversation): void {
     this.conversations.set(conv.conversationId, conv);
-    this.saveToLocalStorage();
+    this.saveConversations();
   }
 
-  public getConversation(id: string): StoredConversation | undefined {
-    return this.conversations.get(id);
-  }
+  public getConversation(id: string): StoredConversation | undefined { return this.conversations.get(id); }
 
   public getAllConversations(): StoredConversation[] {
     return Array.from(this.conversations.values()).sort((a, b) => Number(b.lastSeq - a.lastSeq));
@@ -89,28 +192,37 @@ export class VibeClientStorage {
   public saveMessage(msg: StoredMessage): void {
     const list = this.messages.get(msg.conversationId) || [];
     const idx = list.findIndex(m => m.messageId === msg.messageId);
-    if (idx >= 0) {
-      list[idx] = msg;
-    } else {
+    if (idx >= 0) list[idx] = msg;
+    else {
       list.push(msg);
       list.sort((a, b) => Number(a.seqNumber - b.seqNumber));
     }
     this.messages.set(msg.conversationId, list);
   }
 
-  public getMessages(conversationId: string): StoredMessage[] {
-    return this.messages.get(conversationId) || [];
-  }
+  public getMessages(conversationId: string): StoredMessage[] { return this.messages.get(conversationId) || []; }
 
-  public enqueueOutbox(item: OutboxItem): void {
-    this.outbox.push(item);
+  public enqueueOutbox(item: OutboxItem): boolean {
+    // First record owns its idempotency identity and exact payload.
+    if (this.outbox.some(existing => existing.clientMessageId === item.clientMessageId)) return this.saveOutbox();
+    this.validate(item);
+    if (this.outbox.length >= MAX_OUTBOX_ITEMS) throw new Error('Outbox is full');
+    this.outbox.push({ ...item, payload: new Uint8Array(item.payload) });
+    return this.saveOutbox();
   }
 
   public getPendingOutbox(): OutboxItem[] {
-    return [...this.outbox];
+    return this.outbox.map(item => ({ ...item, payload: new Uint8Array(item.payload) }));
   }
 
-  public removeOutbox(clientMessageId: string): void {
+  public noteOutboxAttempt(clientMessageId: string): boolean {
+    const item = this.outbox.find(record => record.clientMessageId === clientMessageId);
+    if (item && item.retryCount < Number.MAX_SAFE_INTEGER) item.retryCount++;
+    return this.saveOutbox();
+  }
+
+  public removeOutbox(clientMessageId: string): boolean {
     this.outbox = this.outbox.filter(item => item.clientMessageId !== clientMessageId);
+    return this.saveOutbox();
   }
 }
