@@ -22,8 +22,8 @@ import {
   encodeSendMessageCommand,
   encodeAddReactionCommand,
 } from '../protocol/commands.js';
-import { CommandType, ConversationType, EventType, FrameType, MessageDeliveryStatus } from '../protocol/types.js';
-import { VibeClientStorage } from '../storage/storage.js';
+import { CommandType, ConversationType, ErrorCode, EventType, FrameType, MessageDeliveryStatus } from '../protocol/types.js';
+import { VibeClientStorage, decodeQueuedSend } from '../storage/storage.js';
 import { VibeWebSocketTransport } from '../transport/websocket.js';
 
 export interface VibeClientConfig {
@@ -47,7 +47,12 @@ export type VibeEventMap = {
 export class VibeClient {
   public readonly config: Required<VibeClientConfig>;
   private readonly transport: VibeWebSocketTransport;
-  public readonly storage = new VibeClientStorage();
+  private activeStorage = new VibeClientStorage();
+  private accountStores = new Map<string, VibeClientStorage>();
+  public get storage(): VibeClientStorage { return this.activeStorage; }
+  private authGeneration = 0;
+  private authReady = false;
+  private drainingGeneration: number | null = null;
 
   private correlationSeq = 1n;
   private pendingRequests = new Map<bigint, { resolve: (f: Frame) => void; reject: (err: any) => void; timer: any }>();
@@ -111,6 +116,8 @@ export class VibeClient {
     if (state === 'OPEN') {
       this.sendHandshake();
     } else if (state === 'CLOSED') {
+      this.authReady = false;
+      this.authGeneration++;
       this.failPendingRequests(new Error('WebSocket connection closed'));
     }
   }
@@ -184,6 +191,12 @@ export class VibeClient {
   }
 
   public async login(username: string, credential: string, isToken = false): Promise<AuthResultPayload> {
+    const generation = ++this.authGeneration;
+    this.authReady = false;
+    this.authenticatedUserId = null;
+    this.sessionToken = null;
+    this.activeStorage = new VibeClientStorage();
+    this.failPendingRequests(new Error('Authentication scope changed'));
     const cid = this.nextCorrelationId();
     const payload = encodeAuthenticate({
       authMethod: isToken ? 0x02 : 0x01,
@@ -194,18 +207,45 @@ export class VibeClient {
     const frame = Frame.create(FrameType.AUTHENTICATE, cid, payload);
     const resp = await this.send(frame, cid);
 
+    if (generation !== this.authGeneration) throw new Error('Authentication scope changed');
     if (resp.header.type === FrameType.AUTH_RESULT) {
       const result = decodeAuthResult(resp.payload);
       if (result.status === 0) {
+        if (!result.userId) throw new Error('Missing authenticated user identity');
         this.authenticatedUserId = result.userId;
         this.sessionToken = result.token;
+        let storage = this.accountStores.get(result.userId);
+        if (!storage) {
+          storage = new VibeClientStorage(this.accountStoragePrefix(result.userId), result.userId);
+          this.accountStores.set(result.userId, storage);
+        }
+        this.activeStorage = storage;
+        this.authReady = true;
         this.emit('authenticated', result.userId, result.token);
         this.resubscribeConversations();
-        this.drainOutbox();
+        void this.drainOutbox();
       }
       return result;
     }
     throw new Error(`Unexpected auth response type: ${resp.header.type}`);
+  }
+
+  private accountStoragePrefix(userId: string): string | null {
+    try {
+      const url = new URL(this.config.wsUrl);
+      // Query strings/userinfo may contain credentials or tenant routing.
+      // Keep those endpoints memory-only rather than storing or conflating them.
+      if (url.username || url.password || url.search || url.hash ||
+          (url.protocol !== 'ws:' && url.protocol !== 'wss:')) return null;
+      return `vibe_outbox_v2:${encodeURIComponent(JSON.stringify([url.origin + url.pathname, userId]))}:`;
+    } catch {
+      return null;
+    }
+  }
+
+  private reportOutboxDurability(durable: boolean): void {
+    if (!durable) this.emit('error', ErrorCode.DURABILITY_UNAVAILABLE,
+      'Outbox changes are retained in memory; reload durability is unavailable.');
   }
 
   public async createConversation(type: ConversationType, title: string, memberUserIds: string[]): Promise<string> {
@@ -259,7 +299,7 @@ export class VibeClient {
   public async sendMessage(conversationId: string, content: string): Promise<string> {
     this.ensureAuth();
     const messageId = this.randomUUID();
-    const clientMsgId = `m-${Math.random().toString(36).substring(2, 9)}`;
+    const clientMsgId = `m-${this.randomUUID()}`;
 
     const cmdBody = encodeSendMessageCommand({
       commandId: this.randomUUID(),
@@ -272,7 +312,23 @@ export class VibeClient {
       content,
     });
 
-    this.storage.saveMessage({
+    const cmdPayload = encodeCommand({
+      commandType: CommandType.SEND_MESSAGE,
+      clientMessageId: clientMsgId,
+      conversationId,
+      body: cmdBody,
+    });
+
+    const storage = this.activeStorage;
+    const durable = storage.enqueueOutbox({
+      clientMessageId: clientMsgId,
+      commandType: CommandType.SEND_MESSAGE,
+      conversationId,
+      payload: cmdPayload,
+      createdAt: Date.now(),
+      retryCount: 0,
+    });
+    storage.saveMessage({
       messageId,
       conversationId,
       senderId: this.authenticatedUserId!,
@@ -281,44 +337,8 @@ export class VibeClient {
       timestamp: Date.now(),
       status: MessageDeliveryStatus.PENDING_OUTBOX,
     });
-
-    const cmdPayload = encodeCommand({
-      commandType: CommandType.SEND_MESSAGE,
-      clientMessageId: clientMsgId,
-      conversationId,
-      body: cmdBody,
-    });
-
-    if (!this.transport.isOpen()) {
-      this.storage.enqueueOutbox({
-        clientMessageId: clientMsgId,
-        commandType: CommandType.SEND_MESSAGE,
-        conversationId,
-        payload: cmdPayload,
-        createdAt: Date.now(),
-        retryCount: 0,
-      });
-      return messageId;
-    }
-
-    const cid = this.nextCorrelationId();
-    const frame = Frame.create(FrameType.COMMAND, cid, cmdPayload);
-    const resp = await this.send(frame, cid);
-
-    if (resp.header.type === FrameType.COMMAND_RESULT) {
-      const res = decodeCommandResult(resp.payload);
-      if (res.status === 0) {
-        this.storage.saveMessage({
-          messageId,
-          conversationId,
-          senderId: this.authenticatedUserId!,
-          seqNumber: res.assignedSeq,
-          content,
-          timestamp: Date.now(),
-          status: MessageDeliveryStatus.COMMITTED,
-        });
-      }
-    }
+    this.reportOutboxDurability(durable);
+    if (this.authReady && this.transport.isOpen()) await this.drainOutbox();
     return messageId;
   }
 
@@ -352,6 +372,7 @@ export class VibeClient {
 
     switch (frame.header.type) {
       case FrameType.CONVERSATION_EVENT: {
+        if (!this.authReady) break;
         const event = decodeConversationEvent(frame.payload);
         if (event.eventType === EventType.MESSAGE_SENT) {
           // Decode MessageSentEvent payload (skip messageId 16, clientMessageId string, content string)
@@ -408,18 +429,56 @@ export class VibeClient {
 
       this.pendingRequests.set(correlationId, { resolve, reject, timer });
       this.emit('rawFrame', 'TX', FrameType[frame.header.type] || `0x${frame.header.type.toString(16)}`, correlationId.toString(), frame.payload.length, `Sent frame`);
-      this.transport.send(frame);
+      if (!this.transport.send(frame)) {
+        clearTimeout(timer);
+        this.pendingRequests.delete(correlationId);
+        reject(new Error('Transport did not accept the frame'));
+      }
     });
   }
 
-  private drainOutbox(): void {
-    const items = this.storage.getPendingOutbox();
-    for (const item of items) {
-      const cid = this.nextCorrelationId();
-      const frame = Frame.create(FrameType.COMMAND, cid, item.payload);
-      this.send(frame, cid).then(() => {
-        this.storage.removeOutbox(item.clientMessageId);
-      }).catch(e => console.warn('Failed to drain outbox item:', e));
+  private async drainOutbox(): Promise<void> {
+    const generation = this.authGeneration;
+    const storage = this.activeStorage;
+    const userId = this.authenticatedUserId;
+    const current = () => generation === this.authGeneration && storage === this.activeStorage &&
+      this.authReady && this.transport.isOpen() && userId === this.authenticatedUserId;
+    if (!userId || !current() || this.drainingGeneration === generation) return;
+    this.drainingGeneration = generation;
+    try {
+      while (current()) {
+        const item = storage.getPendingOutbox()[0];
+        if (!item) return;
+        const message = decodeQueuedSend(item, userId);
+        this.reportOutboxDurability(storage.noteOutboxAttempt(item.clientMessageId));
+        if (!current()) return;
+        const cid = this.nextCorrelationId();
+        const frame = Frame.create(FrameType.COMMAND, cid, item.payload);
+        const response = await this.send(frame, cid);
+        if (!current()) return;
+        if (response.header.type !== FrameType.COMMAND_RESULT ||
+            response.header.correlationId !== cid) return;
+        const ack = decodeCommandResult(response.payload);
+        if (ack.status !== 0 || ack.errorCode !== 0 ||
+            response.payload.length !== 23 + ack.payload.length) return;
+        // Only a positively decoded result for this exact account/generation
+        // acknowledges the command. On any other response retain it for retry.
+        const durable = storage.removeOutbox(item.clientMessageId);
+        storage.saveMessage({
+          messageId: message.messageId,
+          conversationId: message.conversationId,
+          senderId: message.callerUserId,
+          seqNumber: ack.assignedSeq,
+          content: message.content,
+          timestamp: item.createdAt,
+          status: MessageDeliveryStatus.COMMITTED,
+        });
+        this.reportOutboxDurability(durable);
+      }
+    } catch {
+      // Transport loss, malformed response and failed acknowledgement leave the queue intact.
+    } finally {
+      if (this.drainingGeneration === generation) this.drainingGeneration = null;
     }
   }
 

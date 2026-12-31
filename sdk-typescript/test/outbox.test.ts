@@ -157,3 +157,17 @@ test('late result from an old account cannot clear a different account queue', a
   await tick();
   assert.deepEqual(h.sdk.storage.getPendingOutbox(), bob);
 });
+
+test('damaged conversation cache and malformed/foreign records do not discard the valid queued cohort', () => {
+  const local = installStorage();
+  const record = item('alice');
+  local.setItem('safe:conversations', '{bad');
+  local.setItem('safe:outbox-v1', JSON.stringify([
+    { ...record, payload: Array.from(record.payload) },
+    { ...item('bob', 'other-account'), payload: Array.from(item('bob', 'other-account').payload) },
+    { ...item('alice', 'bad-bytes'), payload: [256, -1, 'bad'] },
+  ]));
+  const storage = new VibeClientStorage('safe:', 'alice');
+  assert.deepEqual(storage.getPendingOutbox(), [record]);
+  assert.equal(storage.outboxDurable, false);
+});
