@@ -3,6 +3,7 @@ package com.vibe.protocol;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -36,6 +37,43 @@ class FrameHeaderTest {
         assertThat(decoded.hasFlag(FrameFlags.FLAG_SYNC)).isTrue();
         assertThat(decoded.hasFlag(FrameFlags.FLAG_URGENT)).isTrue();
         assertThat(decoded.hasFlag(FrameFlags.FLAG_COMPRESSED)).isFalse();
+    }
+
+    @Test
+    void testHeaderEncodingAlwaysUsesNetworkByteOrder() {
+        FrameHeader header = FrameHeader.create(FrameType.COMMAND, (short) 0x1234, 0x0102030405060708L, 42);
+        ByteBuffer canonical = ByteBuffer.allocate(ProtocolConstants.HEADER_SIZE);
+        header.encode(canonical);
+        byte[] expected = canonical.array();
+
+        for (ByteBuffer buffer : new ByteBuffer[] {
+                ByteBuffer.allocate(ProtocolConstants.HEADER_SIZE + 6),
+                ByteBuffer.allocateDirect(ProtocolConstants.HEADER_SIZE + 6)
+        }) {
+            buffer.order(ByteOrder.LITTLE_ENDIAN);
+            buffer.position(3);
+            header.encode(buffer);
+            assertThat(buffer.position()).isEqualTo(3 + ProtocolConstants.HEADER_SIZE);
+            assertThat(buffer.order()).isEqualTo(ByteOrder.LITTLE_ENDIAN);
+            buffer.position(3);
+            byte[] actual = new byte[ProtocolConstants.HEADER_SIZE];
+            buffer.get(actual);
+            assertThat(actual).isEqualTo(expected);
+        }
+    }
+
+    @Test
+    void testHeaderDecodingPreservesCallerOrderAndPosition() {
+        FrameHeader header = FrameHeader.create(FrameType.COMMAND, (short) 0x1234, 0x0102030405060708L, 42);
+        ByteBuffer buffer = ByteBuffer.allocateDirect(ProtocolConstants.HEADER_SIZE + 6);
+        buffer.position(3);
+        header.encode(buffer);
+        buffer.position(3);
+        buffer.order(ByteOrder.LITTLE_ENDIAN);
+
+        assertThat(FrameHeader.decode(buffer)).isEqualTo(header);
+        assertThat(buffer.position()).isEqualTo(3 + ProtocolConstants.HEADER_SIZE);
+        assertThat(buffer.order()).isEqualTo(ByteOrder.LITTLE_ENDIAN);
     }
 
     @Test
