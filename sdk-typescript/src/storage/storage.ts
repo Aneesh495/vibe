@@ -204,10 +204,13 @@ export class VibeClientStorage {
       if (existing.status === MessageDeliveryStatus.READ &&
           msg.status === MessageDeliveryStatus.DELIVERED) return;
       list[idx] = msg;
+      if (existing.seqNumber !== msg.seqNumber) {
+        list.sort((a, b) => a.seqNumber < b.seqNumber ? -1 : a.seqNumber > b.seqNumber ? 1 : 0);
+      }
     }
     else {
       list.push(msg);
-      list.sort((a, b) => Number(a.seqNumber - b.seqNumber));
+      list.sort((a, b) => a.seqNumber < b.seqNumber ? -1 : a.seqNumber > b.seqNumber ? 1 : 0);
     }
     this.messages.set(msg.conversationId, list);
   }
