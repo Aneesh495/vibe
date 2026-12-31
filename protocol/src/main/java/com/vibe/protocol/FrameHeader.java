@@ -1,6 +1,7 @@
 package com.vibe.protocol;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Objects;
 
 /**
@@ -56,13 +57,19 @@ public record FrameHeader(
         if (dst.remaining() < ProtocolConstants.HEADER_SIZE) {
             throw new IllegalArgumentException("Destination buffer too small for header: " + dst.remaining());
         }
-        dst.putInt(magic);
-        dst.put(version);
-        dst.put(type.code());
-        dst.putShort(flags);
-        dst.putLong(correlationId);
-        dst.putInt(payloadLength);
-        dst.putInt(headerCrc);
+        ByteOrder originalOrder = dst.order();
+        try {
+            dst.order(ByteOrder.BIG_ENDIAN);
+            dst.putInt(magic);
+            dst.put(version);
+            dst.put(type.code());
+            dst.putShort(flags);
+            dst.putLong(correlationId);
+            dst.putInt(payloadLength);
+            dst.putInt(headerCrc);
+        } finally {
+            dst.order(originalOrder);
+        }
     }
 
     /**
@@ -74,42 +81,48 @@ public record FrameHeader(
             throw new IllegalArgumentException("Buffer underflow: expected at least 24 bytes, got " + src.remaining());
         }
 
-        int headerStart = src.position();
-        int magic = src.getInt();
-        if (magic != ProtocolConstants.MAGIC) {
-            throw new ProtocolException(ErrorCode.PROTOCOL_MALFORMED_HEADER,
-                    String.format("Invalid magic 0x%08X; expected 0x%08X", magic, ProtocolConstants.MAGIC));
-        }
+        ByteOrder originalOrder = src.order();
+        try {
+            src.order(ByteOrder.BIG_ENDIAN);
+            int headerStart = src.position();
+            int magic = src.getInt();
+            if (magic != ProtocolConstants.MAGIC) {
+                throw new ProtocolException(ErrorCode.PROTOCOL_MALFORMED_HEADER,
+                        String.format("Invalid magic 0x%08X; expected 0x%08X", magic, ProtocolConstants.MAGIC));
+            }
 
-        byte version = src.get();
-        if (version != ProtocolConstants.VERSION_1) {
-            throw new ProtocolException(ErrorCode.PROTOCOL_UNSUPPORTED_VERSION,
-                    "Unsupported protocol version: " + version);
-        }
+            byte version = src.get();
+            if (version != ProtocolConstants.VERSION_1) {
+                throw new ProtocolException(ErrorCode.PROTOCOL_UNSUPPORTED_VERSION,
+                        "Unsupported protocol version: " + version);
+            }
 
-        byte typeCode = src.get();
-        FrameType type = FrameType.fromCode(typeCode);
-        if (type == null) {
-            throw new ProtocolException(ErrorCode.PROTOCOL_MALFORMED_HEADER,
-                    "Unknown frame type code: " + (typeCode & 0xFF));
-        }
+            byte typeCode = src.get();
+            FrameType type = FrameType.fromCode(typeCode);
+            if (type == null) {
+                throw new ProtocolException(ErrorCode.PROTOCOL_MALFORMED_HEADER,
+                        "Unknown frame type code: " + (typeCode & 0xFF));
+            }
 
-        short flags = src.getShort();
-        long correlationId = src.getLong();
-        int payloadLength = src.getInt();
-        if (payloadLength < 0 || payloadLength > ProtocolConstants.MAX_PAYLOAD_LENGTH) {
-            throw new ProtocolException(ErrorCode.PROTOCOL_FRAME_TOO_LARGE,
-                    "Payload length exceeds maximum allowed: " + payloadLength);
-        }
+            short flags = src.getShort();
+            long correlationId = src.getLong();
+            int payloadLength = src.getInt();
+            if (payloadLength < 0 || payloadLength > ProtocolConstants.MAX_PAYLOAD_LENGTH) {
+                throw new ProtocolException(ErrorCode.PROTOCOL_FRAME_TOO_LARGE,
+                        "Payload length exceeds maximum allowed: " + payloadLength);
+            }
 
-        int expectedCrc = src.getInt();
-        int computedCrc = CRC32CUtil.compute(src, headerStart, 20);
-        if (expectedCrc != computedCrc) {
-            throw new ProtocolException(ErrorCode.PROTOCOL_CHECKSUM_MISMATCH,
-                    String.format("Header CRC mismatch: expected 0x%08X, computed 0x%08X", expectedCrc, computedCrc));
-        }
+            int expectedCrc = src.getInt();
+            int computedCrc = CRC32CUtil.compute(src, headerStart, 20);
+            if (expectedCrc != computedCrc) {
+                throw new ProtocolException(ErrorCode.PROTOCOL_CHECKSUM_MISMATCH,
+                        String.format("Header CRC mismatch: expected 0x%08X, computed 0x%08X", expectedCrc, computedCrc));
+            }
 
-        return new FrameHeader(magic, version, type, flags, correlationId, payloadLength, expectedCrc);
+            return new FrameHeader(magic, version, type, flags, correlationId, payloadLength, expectedCrc);
+        } finally {
+            src.order(originalOrder);
+        }
     }
 
     public static int computeHeaderCrc(int magic, byte version, byte type, short flags, long correlationId, int payloadLength) {
