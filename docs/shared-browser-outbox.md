@@ -29,3 +29,8 @@ using actual SDK calls and synthetic wire receipts. Browser locks are
 the coordination mechanism; the Node controls validate the protocol
 with its realm fallback. Old application versions that do not use the
 protocol are not cross-context-safe.
+
+The Chromium fixture separately shares an origin between two real tabs,
+verifies both writes and settlement, observes the pending browser drain
+lock, and checks the memory-only unsupported-lock fallback. This is
+cooperative same-origin coordination, not arbitrary external writers.

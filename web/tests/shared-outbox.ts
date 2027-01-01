@@ -9,12 +9,12 @@ let release: (()=>void) | undefined;
 
 function item(id: string): OutboxItem {
   const body = encodeSendMessageCommand({
-    commandId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', timestamp: 9n,
+    commandId: crypto.randomUUID(), timestamp: 9n,
     callerUserId: 'reader', callerDeviceId: 'fixture-device', clientMessageId: id,
-    messageId: '00000000-0000-4000-8000-000000000003',
+    messageId: crypto.randomUUID(),
     conversationId: conversation, content: id,
   });
-  return {clientMessageId:id, commandType:CommandType.SEND_MESSAGE, conversationId,
+  return {clientMessageId:id, commandType:CommandType.SEND_MESSAGE, conversationId:conversation,
     payload:encodeCommand({commandType:CommandType.SEND_MESSAGE,clientMessageId:id,conversationId,body}),
     createdAt:123,retryCount:0};
 }
