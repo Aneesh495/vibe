@@ -43,7 +43,16 @@ public final class SqliteClientStorage implements AutoCloseable {
             stmt.execute("PRAGMA foreign_keys=ON;");
         }
 
-        initSchema();
+        try {
+            initSchema();
+        } catch (SQLException failure) {
+            try {
+                connection.close();
+            } catch (SQLException closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
+        }
         log.info("Initialized SQLite client storage at {}", dbPath);
     }
 
@@ -115,6 +124,55 @@ public final class SqliteClientStorage implements AutoCloseable {
                 );
             """);
         }
+        initOutboxOrder();
+    }
+
+    // Preserve the previous timestamp/rowid order for legacy records. New
+    // durable acceptances receive immutable sequence numbers in the same
+    // SQLite statement as the outbox insert, independent of wall-clock time.
+    private void initOutboxOrder() throws SQLException {
+        transaction(() -> {
+            try (Statement stmt = connection.createStatement()) {
+                boolean legacy;
+                try (ResultSet rs = stmt.executeQuery("""
+                        SELECT 1 FROM sqlite_master
+                        WHERE type = 'table' AND name = 'outbox_enqueue_order'
+                        """)) {
+                    legacy = !rs.next();
+                }
+                stmt.execute("""
+                    CREATE TABLE IF NOT EXISTS outbox_enqueue_order (
+                        enqueue_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        client_message_id TEXT NOT NULL UNIQUE,
+                        FOREIGN KEY (client_message_id) REFERENCES outbox(client_message_id) ON DELETE CASCADE
+                    );
+                    """);
+                if (legacy) {
+                    stmt.execute("""
+                        INSERT INTO outbox_enqueue_order (client_message_id)
+                        SELECT client_message_id FROM outbox
+                        ORDER BY created_at ASC, rowid ASC;
+                        """);
+                } else {
+                    // An established queue with missing order metadata is
+                    // not a legacy queue. Do not guess where that item belongs.
+                    try (ResultSet rs = stmt.executeQuery("""
+                            SELECT 1 FROM outbox o LEFT JOIN outbox_enqueue_order q
+                            ON q.client_message_id = o.client_message_id
+                            WHERE q.client_message_id IS NULL LIMIT 1
+                            """)) {
+                        if (rs.next()) throw new SQLException("Outbox command has no durable enqueue order");
+                    }
+                }
+                stmt.execute("""
+                    CREATE TRIGGER IF NOT EXISTS outbox_record_enqueue_order
+                    AFTER INSERT ON outbox
+                    BEGIN
+                        INSERT INTO outbox_enqueue_order (client_message_id) VALUES (NEW.client_message_id);
+                    END;
+                    """);
+            }
+        });
     }
 
     // --- Conversations ---
@@ -472,10 +530,17 @@ public final class SqliteClientStorage implements AutoCloseable {
 
     public synchronized List<OutboxItem> getPendingOutbox() throws SQLException {
         List<OutboxItem> list = new ArrayList<>();
-        String sql = "SELECT * FROM outbox ORDER BY created_at ASC;";
+        String sql = """
+            SELECT o.*, q.enqueue_seq AS durable_enqueue_seq
+            FROM outbox o
+            LEFT JOIN outbox_enqueue_order q ON q.client_message_id = o.client_message_id
+            ORDER BY q.enqueue_seq ASC;
+            """;
         try (PreparedStatement ps = connection.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
+                rs.getLong("durable_enqueue_seq");
+                if (rs.wasNull()) throw new SQLException("Outbox command has no durable enqueue order");
                 String convIdStr = rs.getString("conversation_id");
                 UUID convId = convIdStr != null ? UUID.fromString(convIdStr) : null;
                 list.add(new OutboxItem(

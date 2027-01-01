@@ -44,7 +44,8 @@ sequenceDiagram
 - **Local SQLite Schema**:
   - `conversations`: metadata, type, title, last acknowledged sequence.
   - `messages`: messageId, conversationId, sender, content, delivery status, timestamp, attachment metadata.
-  - `outbox`: ordered table containing serialized command payloads, retry counts, and creation timestamps.
+  - `outbox`: serialized command payloads, retry counts, and creation timestamps.
+  - `outbox_enqueue_order`: durable SQLite acceptance-order keys, assigned atomically by the outbox insert trigger.
   - `contacts`: contact graph, friend request status, block state.
 - **Delivery States**:
   - `PENDING_OUTBOX`: queued locally; not yet acknowledged by server.
@@ -152,3 +153,23 @@ Conversation event delivery and receipt settlement are independent signals:
 a held response fixture suppresses fanout, displays a durable pending row,
 and then releases the actual server receipt. The selected desktop row
 must advance to the assigned committed sequence without a manual reload.
+
+### Durable replay order independent of clock adjustments
+
+For new queued commands, an SQLite insert trigger creates an immutable
+`INTEGER PRIMARY KEY AUTOINCREMENT` order key in the same database
+statement. The key's foreign key cascades when its command is removed;
+retry updates do not insert another key. The drain sorts by this explicit
+local acceptance sequence, rather than by user-adjustable wall-clock time
+or a mutable implicit rowid. The sequence survives close, reopen, and
+VACUUM. It orders accepted pending records, not concurrent online sends
+or remote arrival time.
+
+Migration creates the order table, assigns existing entries in their
+previous creation-time order with rowid as a deterministic tie breaker,
+and installs the insert trigger in one local transaction. A new acceptance
+is appended after those older entries even if its timestamp moves backwards.
+An established queue missing a sequence is not silently reconstructed:
+read and reopen fail closed and retain the original command bytes.
+Native SQLite regressions exercise clock rollback, ties, duplicate retry,
+removal, VACUUM, migration and the missing-order failure path.
