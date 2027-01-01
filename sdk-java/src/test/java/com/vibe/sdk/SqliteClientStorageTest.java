@@ -2,6 +2,7 @@ package com.vibe.sdk;
 
 import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
+import com.vibe.protocol.ErrorCode;
 import com.vibe.protocol.payload.CommandType;
 import com.vibe.protocol.payload.CommandResultPayload;
 import com.vibe.sdk.storage.*;
@@ -307,5 +308,43 @@ class SqliteClientStorageTest {
                 .containsExactly(first);
         assertThat(storage.getMessages(conv, 1, 0)).extracting(StoredMessage::messageId)
                 .containsExactly(pending2.messageId());
+    }
+
+    @Test
+    void uncertainDurabilityResultRetainsExactCommandAcrossReopen(@TempDir Path directory) throws Exception {
+        UUID conv = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        var send = new SendMessageCommand(UUID.randomUUID(), now, "u-fixture", "device",
+                "uncertain-durability", UUID.randomUUID(), conv, "pending", null);
+        var denied = new SendMessageCommand(UUID.randomUUID(), now + 1, "u-fixture", "device",
+                "definitive-rejection", UUID.randomUUID(), conv, "denied", null);
+        var item = outbox(send);
+        var rejected = outbox(denied);
+        try (var db = new SqliteClientStorage(directory, "uncertain")) {
+            db.saveConversation(new StoredConversation(conv, ConversationType.GROUP, "fixture", now, 0, 0));
+            db.persistPendingMessage(pending(send), item);
+            db.resolveQueuedMessage(item, CommandResultPayload.failure(
+                    ErrorCode.DURABILITY_TIMEOUT.code(), new byte[0]));
+            assertThat(db.getPendingOutbox()).singleElement().satisfies(retained -> {
+                assertThat(retained.clientMessageId()).isEqualTo(item.clientMessageId());
+                assertThat(retained.payload()).isEqualTo(item.payload());
+            });
+            assertThat(status(db, conv, send.messageId())).isEqualTo(MessageDeliveryStatus.PENDING_OUTBOX);
+            db.persistPendingMessage(pending(denied), rejected);
+            db.resolveQueuedMessage(rejected, CommandResultPayload.failure(
+                    ErrorCode.DOMAIN_NOT_A_MEMBER.code(), new byte[0]));
+            assertThat(status(db, conv, denied.messageId())).isEqualTo(MessageDeliveryStatus.FAILED);
+            assertThat(db.getPendingOutbox()).hasSize(1);
+        }
+        try (var reopened = new SqliteClientStorage(directory, "uncertain")) {
+            var retained = reopened.getPendingOutbox().getFirst();
+            assertThat(retained.payload()).isEqualTo(item.payload());
+            reopened.resolveQueuedMessage(retained, CommandResultPayload.success(
+                    11, now, send.messageId().toString().getBytes(StandardCharsets.UTF_8)));
+            assertThat(reopened.getPendingOutbox()).isEmpty();
+            assertThat(status(reopened, conv, send.messageId())).isEqualTo(MessageDeliveryStatus.COMMITTED);
+            assertThat(reopened.getMessages(conv, 10, 0)).filteredOn(row -> row.messageId().equals(send.messageId()))
+                    .singleElement().satisfies(row -> assertThat(row.seqNumber()).isEqualTo(11));
+        }
     }
 }
