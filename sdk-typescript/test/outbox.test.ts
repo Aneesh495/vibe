@@ -189,6 +189,12 @@ test('damaged conversation cache and malformed/foreign records do not discard th
   const storage = new VibeClientStorage('safe:', 'alice');
   assert.deepEqual(storage.getPendingOutbox(), [record]);
   assert.equal(storage.outboxDurable, false);
+  const restored = storage.getMessages(conversation);
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].messageId, decodeQueuedSend(record, 'alice').messageId);
+  assert.equal(restored[0].senderId, 'alice');
+  assert.equal(restored[0].content, 'synthetic\0é');
+  assert.equal(restored[0].status, MessageDeliveryStatus.PENDING_OUTBOX);
 });
 
 function deliveredEvent(messageId: string, clientId: string, content: string, seq = 42n): Frame {
@@ -385,4 +391,45 @@ test('a correlated terminal rejection does not downgrade an already delivered ro
   assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
   assert.equal(h.sdk.storage.getMessages(conversation)[0].status, MessageDeliveryStatus.DELIVERED);
   assert.equal(h.sdk.storage.getMessages(conversation)[0].seqNumber, 42n);
+});
+
+test('reopening the authenticated browser reconstructs the exact pending rows before transport returns', async () => {
+  installStorage();
+  const first = harness('alice');
+  await first.sdk.login('alice', 'synthetic');
+  first.transport.open = false;
+  const ids = [
+    await first.sdk.sendMessage(conversation, 'first pending'),
+    await first.sdk.sendMessage(conversation, 'second pending'),
+  ];
+  const pending = first.sdk.storage.getPendingOutbox();
+
+  const restored = harness('alice');
+  restored.transport.open = false;
+  await restored.sdk.login('alice', 'synthetic');
+  const expected = pending.map((item, index) => ({
+    messageId: ids[index], conversationId: conversation, senderId: 'alice',
+    seqNumber: 0n, content: index === 0 ? 'first pending' : 'second pending',
+    timestamp: item.createdAt, status: MessageDeliveryStatus.PENDING_OUTBOX,
+  }));
+  assert.deepEqual(restored.sdk.storage.getMessages(conversation), expected);
+  assert.deepEqual(restored.sdk.storage.getPendingOutbox(), pending);
+  assert.equal(restored.commands.length, 0);
+  await restored.sdk.login('alice', 'synthetic');
+  assert.deepEqual(restored.sdk.storage.getMessages(conversation), expected);
+
+  const other = harness('bob');
+  other.transport.open = false;
+  await other.sdk.login('bob', 'synthetic');
+  assert.deepEqual(other.sdk.storage.getMessages(conversation), []);
+  assert.deepEqual(other.sdk.storage.getPendingOutbox(), []);
+
+  restored.transport.open = true;
+  restored.setReply(async frame => success(frame, 51n + BigInt(ids.indexOf(commandMessage(frame).messageId))));
+  await restored.sdk.login('alice', 'synthetic');
+  await tick();
+  assert.deepEqual(restored.sdk.storage.getPendingOutbox(), []);
+  assert.deepEqual(restored.commands.map(frame => frame.payload), pending.map(x => x.payload));
+  assert.deepEqual(restored.sdk.storage.getMessages(conversation),
+    expected.map((row, index) => ({ ...row, seqNumber: 51n + BigInt(index), status: MessageDeliveryStatus.COMMITTED })));
 });
