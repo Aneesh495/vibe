@@ -80,6 +80,9 @@ export class VibeClientStorage {
   private messages = new Map<string, StoredMessage[]>();
   private outbox: OutboxItem[] = [];
   private durable = false;
+  // Record identities known to exist in the last successful localStorage
+  // image; a failed save must not erase that knowledge.
+  private persistedIds = new Set<string>();
 
   // No implicit origin-wide storage. A caller must supply an owned namespace.
   constructor(private readonly storagePrefix: string | null = null, private readonly ownerId?: string) {
@@ -144,6 +147,7 @@ export class VibeClientStorage {
           if (seen.has(item.clientMessageId)) { invalid = true; continue; }
           seen.add(item.clientMessageId);
           this.outbox.push(item);
+          this.persistedIds.add(item.clientMessageId);
           // A persisted command is the source of its optimistic message row.
           // Restore it only after envelope/account/identity validation, before
           // the authenticated storage is exposed to the browser.
@@ -185,6 +189,7 @@ export class VibeClientStorage {
         if (raw.length > MAX_OUTBOX_JSON) return false;
         localStorage.setItem(key, raw);
       }
+      this.persistedIds = new Set(this.outbox.map(record => record.clientMessageId));
       this.durable = true;
     } catch { /* Keep the in-memory queue and report failure to the caller. */ }
     return this.durable;
@@ -248,8 +253,21 @@ export class VibeClientStorage {
     return this.saveOutbox();
   }
 
-  public removeOutbox(clientMessageId: string): boolean {
+  public settleOutbox(clientMessageId: string): { removed: boolean; durable: boolean } {
+    const before = this.outbox;
     this.outbox = this.outbox.filter(item => item.clientMessageId !== clientMessageId);
-    return this.saveOutbox();
+    const durable = this.saveOutbox();
+    if (!durable && this.persistedIds.has(clientMessageId)) {
+      // The prior durable image is still known to contain this command.
+      // Do not pretend it was removed or dispatch later commands ahead of it.
+      this.outbox = before;
+      return { removed: false, durable: false };
+    }
+    // Never-persisted or explicitly memory-only queues can still finish.
+    return { removed: true, durable };
+  }
+
+  public removeOutbox(clientMessageId: string): boolean {
+    return this.settleOutbox(clientMessageId).durable;
   }
 }

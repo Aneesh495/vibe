@@ -266,3 +266,6 @@ For `SEND_MESSAGE`, a successful result is a positive assigned sequence, error c
 2. **Buffer Compaction**: When frames are sliced from a direct `ByteBuffer`, the remaining unread bytes are compacted using `ByteBuffer.compact()` or held in a ring buffer to avoid memory copies.
 3. **Frame Packing**: Multiple consecutive frames arriving in a single TCP packet or TLS record are processed in a single reactor pass without yielding the thread prematurely.
 4. **Slow Producer / Stalled Peer**: Channels with partial frames that remain uncompleted for longer than the connection idle timeout are safely reaped.
+
+
+Browser storage retention: the client retains identities from its last successful local-storage image. If a known persisted command cannot be removed after a matching receipt, the in-memory queue is restored, the optimistic row is left unresolved, and dispatch pauses until the same immutable command can reconcile again. Memory-only commands may still settle locally, with an explicit durability-unavailable warning. This is not a cross-tab atomic transaction, and a failed storage operation does not imply that the remote command failed.
