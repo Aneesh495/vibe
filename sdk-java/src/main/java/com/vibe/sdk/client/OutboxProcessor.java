@@ -20,6 +20,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Background worker responsible for draining offline outbox items when connectivity is restored.
@@ -35,6 +36,9 @@ public final class OutboxProcessor implements AutoCloseable {
         return t;
     });
     private final AtomicBoolean draining = new AtomicBoolean(false);
+    // Level-triggered wake: a resume that races with an active worker must
+    // still be observed when that worker releases its ownership.
+    private final AtomicReference<VibeClient.LocalSession> requested = new AtomicReference<>();
     private final Runnable beforeRelease;
 
     public OutboxProcessor(VibeClient client) {
@@ -50,13 +54,40 @@ public final class OutboxProcessor implements AutoCloseable {
      * Triggers asynchronous draining of any pending items in the offline outbox.
      */
     public void triggerDrain() {
-        VibeClient.LocalSession expected = client.activeSession();
-        if (expected == null) return;
-        if (draining.compareAndSet(false, true)) {
+        // Capture and publish under the client's session monitor so an old
+        // account's delayed request cannot overwrite a newer authenticated wake.
+        synchronized (client) {
+            VibeClient.LocalSession expected = client.activeSession();
+            if (expected == null) return;
+            requested.set(expected);
+        }
+        scheduleRequested();
+    }
+
+    private void scheduleRequested() {
+        if (!draining.compareAndSet(false, true)) return;
+        try {
+            drainExecutor.submit(this::runRequested);
+        } catch (RejectedExecutionException closed) {
+            requested.set(null);
+            draining.set(false);
+        }
+    }
+
+    private void runRequested() {
+        try {
+            VibeClient.LocalSession expected = requested.getAndSet(null);
+            if (expected != null) drainLoop(expected);
+        } finally {
             try {
-                drainExecutor.submit(() -> drainLoop(expected));
-            } catch (RejectedExecutionException closed) {
+                beforeRelease.run();
+            } finally {
+                // Release ownership before checking the published wake. A
+                // concurrent trigger either takes ownership itself or leaves
+                // its request for us. The worker never self-retries a failed
+                // command without another externally published wake.
                 draining.set(false);
+                if (requested.get() != null) scheduleRequested();
             }
         }
     }
@@ -140,21 +171,12 @@ public final class OutboxProcessor implements AutoCloseable {
             }
         } catch (Exception e) {
             log.error("Error in outbox drain loop: {}", e.getMessage(), e);
-        } finally {
-            try {
-                beforeRelease.run();
-            } finally {
-                draining.set(false);
-            }
-            // A different authenticated account/session may have arrived
-            // while an older drain was unwinding. Never reuse its storage.
-            VibeClient.LocalSession current = client.activeSession();
-            if (current != null && current != expected) triggerDrain();
         }
     }
 
     @Override
     public void close() {
+        requested.set(null);
         drainExecutor.shutdownNow();
     }
 }
