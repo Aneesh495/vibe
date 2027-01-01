@@ -23,7 +23,7 @@ import {
   encodeSendMessageCommand,
   encodeAddReactionCommand,
 } from '../protocol/commands.js';
-import { CommandType, ConversationType, ErrorCode, EventType, FrameType, MessageDeliveryStatus } from '../protocol/types.js';
+import { ClientErrorCode, CommandType, ConversationType, EventType, FrameType, MessageDeliveryStatus } from '../protocol/types.js';
 import { VibeClientStorage, decodeQueuedSend } from '../storage/storage.js';
 import { VibeWebSocketTransport } from '../transport/websocket.js';
 
@@ -245,7 +245,7 @@ export class VibeClient {
   }
 
   private reportOutboxDurability(durable: boolean): void {
-    if (!durable) this.emit('error', ErrorCode.DURABILITY_UNAVAILABLE,
+    if (!durable) this.emit('error', ClientErrorCode.OUTBOX_STORAGE_UNAVAILABLE,
       'Outbox changes are retained in memory; reload durability is unavailable.');
   }
 
