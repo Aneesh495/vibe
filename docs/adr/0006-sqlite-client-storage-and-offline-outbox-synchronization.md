@@ -232,3 +232,18 @@ receipts and failed durable removal. It compares command bytes, reloads the
 persistent queue, reauthenticates and checks both committed sequence numbers.
 This uses a controlled transport and storage fixture, not a cross-tab lease
 or a guarantee about every server crash or browser storage implementation.
+
+### Java settlement listener isolation
+
+Settlement notifications are dispatched in local settlement order by a
+separate single-thread executor. The delivery owner never waits for
+application listener code: a listener may enqueue another online send and
+wait for its receipt without blocking delivery. Each task captures the
+original account session and listeners and rechecks the current session
+before invoking them. Removed listeners are skipped. Closing the client
+can discard queued notifications but cannot undo a successful SQLite
+settlement; application callbacks are notifications rather than a durable
+event stream. A slow callback can delay subsequent notifications, not the
+message delivery worker. The real loopback integration regression awaits a
+nested send inside the first settlement listener and checks that both
+messages have distinct committed sequences and that the queue is empty.
