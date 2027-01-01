@@ -56,6 +56,7 @@ export class VibeClient {
   private authGeneration = 0;
   private authReady = false;
   private drainingGeneration: number | null = null;
+  private blockedDrainGeneration: number | null = null;
 
   private correlationSeq = 1n;
   private pendingRequests = new Map<bigint, { resolve: (f: Frame) => void; reject: (err: any) => void; timer: any }>();
@@ -449,12 +450,15 @@ export class VibeClient {
     const userId = this.authenticatedUserId;
     const current = () => generation === this.authGeneration && storage === this.activeStorage &&
       this.authReady && this.transport.isOpen() && userId === this.authenticatedUserId;
-    if (!userId || !current() || this.drainingGeneration === generation) return;
+    if (!userId || !current() || this.drainingGeneration === generation ||
+        this.blockedDrainGeneration === generation) return;
     this.drainingGeneration = generation;
+    let unsettledHead = false;
     try {
       while (current()) {
         const item = storage.getPendingOutbox()[0];
         if (!item) return;
+        unsettledHead = true;
         const message = decodeQueuedSend(item, userId);
         this.reportOutboxDurability(storage.noteOutboxAttempt(item.clientMessageId));
         if (!current()) return;
@@ -491,6 +495,7 @@ export class VibeClient {
           this.reportOutboxDurability(false);
           return;
         }
+        unsettledHead = false;
         // After a matching receipt, never downgrade a more authoritative
         // delivery/read or committed record because a later rejection arrived.
         if (!existing || existing.status === MessageDeliveryStatus.PENDING_OUTBOX ||
@@ -511,6 +516,12 @@ export class VibeClient {
     } catch {
       // Transport loss, malformed response and failed acknowledgement leave the queue intact.
     } finally {
+      // A new send may append to the FIFO, but it cannot retry an ambiguous
+      // head on this authenticated connection. Only fresh authentication can
+      // reconcile it. An old response must not block a newer account scope.
+      if (unsettledHead && generation === this.authGeneration && storage === this.activeStorage) {
+        this.blockedDrainGeneration = generation;
+      }
       if (this.drainingGeneration === generation) this.drainingGeneration = null;
     }
   }
