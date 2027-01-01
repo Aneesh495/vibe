@@ -746,4 +746,93 @@ class VibeClientIntegrationTest {
             }
         }
     }
+
+    @Test
+    void testSameSessionReconnectWhilePreviousDrainUnwindsRetainsWake(@TempDir Path clientDir) throws Exception {
+        try (ReceiptProxy proxy = new ReceiptProxy(tcpPort, false, true)) {
+            var cfg = proxyConfig(proxy, clientDir, "fixture-drain-reconnect-wake");
+            var beforeRelease = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            var initialDrain = new java.util.concurrent.CountDownLatch(1);
+            var armGate = new AtomicBoolean(false);
+            var gateProblem = new AtomicReference<Throwable>();
+            Runnable gate = () -> {
+                if (!armGate.compareAndSet(true, false)) {
+                    initialDrain.countDown();
+                    return;
+                }
+                beforeRelease.countDown();
+                try {
+                    if (!release.await(15, TimeUnit.SECONDS))
+                        gateProblem.set(new IllegalStateException("Fixture drain release timed out"));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    gateProblem.set(interrupted);
+                }
+            };
+            try (VibeClient client = com.vibe.sdk.client.ControlledOutboxClient.create(cfg, gate)) {
+                try {
+                    client.start().get(5, TimeUnit.SECONDS);
+                    var auth = client.register("samesessionwake", "fixture-pass", "Wake", "Fixture", "avatar.png")
+                            .get(5, TimeUnit.SECONDS);
+                    assertThat(auth.isSuccess()).isTrue();
+                    assertThat(initialDrain.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThat(client.createConversation(ConversationType.GROUP, "Wake fixture",
+                            List.of(auth.userId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+                    UUID conversation = client.storage().getAllConversations().getFirst().conversationId();
+                    var originalStore = client.storage();
+
+                    proxy.disconnectPeers();
+                    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (client.isConnected() && System.nanoTime() < end) Thread.sleep(10);
+                    assertThat(client.isConnected()).isFalse();
+                    assertThat(client.sendMessage(conversation, "same-session replay", null).get(5, TimeUnit.SECONDS)
+                            .assignedSeq()).isZero();
+                    var queued = originalStore.getPendingOutbox().getFirst();
+                    armGate.set(true);
+                    proxy.arm();
+                    client.connect().get(5, TimeUnit.SECONDS);
+                    var authoritative = proxy.authoritative.get(10, TimeUnit.SECONDS);
+                    assertThat(authoritative.isSuccess()).isTrue();
+                    assertThat(beforeRelease.await(10, TimeUnit.SECONDS)).isTrue();
+                    assertThat(originalStore.getPendingOutbox()).singleElement().satisfies(item -> {
+                        assertThat(item.clientMessageId()).isEqualTo(queued.clientMessageId());
+                        assertThat(item.retryCount()).isEqualTo(1);
+                    });
+                    // The old drain has already decided to stop, but has not
+                    // released its worker flag. Reconnect the same local session.
+                    proxy.disconnectPeers();
+                    end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (client.isConnected() && System.nanoTime() < end) Thread.sleep(10);
+                    assertThat(client.isConnected()).isFalse();
+                    client.connect().get(5, TimeUnit.SECONDS);
+                    end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (!client.isAuthenticated() && System.nanoTime() < end) Thread.sleep(10);
+                    // Resume publishes authentication and calls triggerDrain
+                    // under this monitor. Acquiring it proves the wake was sent.
+                    synchronized (client) {
+                        assertThat(client.isAuthenticated()).isTrue();
+                        assertThat(client.authenticatedUserId()).isEqualTo(auth.userId());
+                        assertThat(client.storage()).isSameAs(originalStore);
+                    }
+                    release.countDown();
+
+                    var replay = proxy.replayed.get(5, TimeUnit.SECONDS);
+                    assertThat(replay.clientMessageId()).isEqualTo(queued.clientMessageId());
+                    assertThat(replay.body()).isEqualTo(queued.payload());
+                    assertThat(proxy.replayedReceipt.get(5, TimeUnit.SECONDS).assignedSeq())
+                            .isEqualTo(authoritative.assignedSeq());
+                    end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (!originalStore.getPendingOutbox().isEmpty() && System.nanoTime() < end) Thread.sleep(10);
+                    assertThat(originalStore.getPendingOutbox()).isEmpty();
+                    assertThat(originalStore.getMessages(conversation,10,0)).singleElement().satisfies(row ->
+                            assertThat(row.seqNumber()).isEqualTo(authoritative.assignedSeq()));
+                    assertThat(server.stateMachine().getMessages(conversation,1,10)).hasSize(1);
+                    assertThat(gateProblem.get()).isNull();
+                } finally {
+                    release.countDown();
+                }
+            }
+        }
+    }
 }

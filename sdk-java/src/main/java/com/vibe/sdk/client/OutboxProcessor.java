@@ -35,9 +35,15 @@ public final class OutboxProcessor implements AutoCloseable {
         return t;
     });
     private final AtomicBoolean draining = new AtomicBoolean(false);
+    private final Runnable beforeRelease;
 
     public OutboxProcessor(VibeClient client) {
+        this(client, () -> {});
+    }
+
+    OutboxProcessor(VibeClient client, Runnable beforeRelease) {
         this.client = client;
+        this.beforeRelease = beforeRelease;
     }
 
     /**
@@ -135,7 +141,11 @@ public final class OutboxProcessor implements AutoCloseable {
         } catch (Exception e) {
             log.error("Error in outbox drain loop: {}", e.getMessage(), e);
         } finally {
-            draining.set(false);
+            try {
+                beforeRelease.run();
+            } finally {
+                draining.set(false);
+            }
             // A different authenticated account/session may have arrived
             // while an older drain was unwinding. Never reuse its storage.
             VibeClient.LocalSession current = client.activeSession();
