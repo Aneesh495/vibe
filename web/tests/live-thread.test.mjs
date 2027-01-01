@@ -300,7 +300,7 @@ test('a queue-accepted send clears once even before its transport receipt',async
   }finally{await browser?.close();await server.close();}
 });
 
-test('unsupported staged metadata cannot silently submit a partial text message',async()=>{
+test('unsupported staged attachments cannot silently submit a partial text message',async()=>{
   const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
   let browser;
   try{
@@ -309,16 +309,8 @@ test('unsupported staged metadata cannot silently submit a partial text message'
     browser=await chromium.launch();
     const page=await browser.newPage();
     await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
-    const room='00000000-0000-4000-8000-000000000002';
-    await page.evaluate(room=>window.fixtureReceive(room,'other message'),room);
-    await page.getByText('other message',{exact:true}).waitFor();
-    await page.getByTitle('Reply to message').click();
     const composer=page.getByPlaceholder('Type a message (Enter to send)...');
-    await composer.fill('text with metadata');await composer.press('Enter');
-    await page.getByRole('alert',{name:'Message not queued'}).waitFor();
-    assert.equal(await composer.inputValue(),'text with metadata');
-    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),0);
-    await page.getByRole('button',{name:'Remove staged reply',exact:true}).click();
+    await composer.fill('text with metadata');
     await page.locator('input[type=file]').setInputFiles({name:'fixture.txt',mimeType:'text/plain',buffer:Buffer.from('fixture')});
     await page.getByText('fixture.txt',{exact:true}).waitFor();
     await composer.press('Enter');
@@ -326,6 +318,72 @@ test('unsupported staged metadata cannot silently submit a partial text message'
     assert.equal(await composer.inputValue(),'text with metadata');
     assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),0);
     assert.equal(await page.evaluate(()=>window.fixtureHasPendingSend()),false);
+  }finally{await browser?.close();await server.close();}
+});
+
+test('reply composer retains conversation-scoped metadata through local acceptance and receipt',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen(); const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const room='00000000-0000-4000-8000-000000000002';
+    const id=await page.evaluate(room=>window.fixtureReceive(room,'parent message'),room);
+    await page.getByText('parent message',{exact:true}).waitFor();
+    await page.getByTitle('Reply to message').click();
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('first reply');
+    await page.getByText('Second room',{exact:true}).click();
+    assert.equal(await page.getByRole('button',{name:'Remove staged reply'}).count(),0);
+    await composer.fill('other draft');
+    await page.getByText('Actual room',{exact:true}).click();
+    assert.equal(await composer.inputValue(),'first reply');
+    await page.getByRole('button',{name:'Remove staged reply'}).waitFor({timeout:3000});
+    await composer.press('Enter');
+    await page.getByText('first reply',{exact:true}).waitFor();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend());
+    assert.equal(await page.evaluate(()=>window.fixturePendingReply()),id);
+    assert.equal(await composer.inputValue(),'');
+    assert.equal(await page.getByRole('button',{name:'Remove staged reply'}).count(),0);
+    await page.evaluate(()=>window.fixtureFinishSend());
+    await page.getByRole('status',{name:'COMMITTED'}).waitFor();
+    await page.getByText('Replying to friend: parent message',{exact:true}).waitFor();
+    await page.getByText('Second room',{exact:true}).click();
+    assert.equal(await composer.inputValue(),'other draft');
+  }finally{await browser?.close();await server.close();}
+});
+
+test('an accepted reply cannot clear a newly staged reply while its queue lock was held',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen(); const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const room='00000000-0000-4000-8000-000000000002';
+    const first=await page.evaluate(room=>window.fixtureReceive(room,'first parent'),room);
+    await page.evaluate(room=>window.fixtureReceive(room,'second parent'),room);
+    await page.getByText('second parent',{exact:true}).waitFor();
+    await page.getByTitle('Reply to message').nth(0).click();
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('queued first response');
+    await page.evaluate(()=>window.fixtureHoldMutation());
+    await composer.press('Enter');
+    await page.getByRole('button',{name:'Sending...'}).waitFor({timeout:3000});
+    await page.getByTitle('Reply to message').nth(1).click();
+    await composer.fill('new second response');
+    await page.evaluate(()=>window.fixtureReleaseMutation());
+    await page.getByText('queued first response',{exact:true}).waitFor();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend());
+    assert.equal(await page.evaluate(()=>window.fixturePendingReply()),first);
+    await page.getByRole('button',{name:'Send',exact:true}).waitFor();
+    assert.equal(await composer.inputValue(),'new second response');
+    await page.getByText(/Replying to @friend: "second parent"/).waitFor();
+    await page.evaluate(()=>window.fixtureFinishSend());
+    await page.getByRole('status',{name:'COMMITTED'}).waitFor();
   }finally{await browser?.close();await server.close();}
 });
 

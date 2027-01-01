@@ -116,6 +116,7 @@ Object.assign(window, {
   },
   fixtureHasPendingSend(){return !!held;},
   fixtureReloadPending(){return new VibeClientStorage(prefix,'reader').getPendingOutbox().length;},
+  fixturePendingReply(){const row = new VibeClientStorage(prefix,'reader').getPendingOutbox()[0];return row ? decodeQueuedSend(row,'reader').replyToMessageId : null;},
   fixtureFinishSend() {
     if (!held) throw new Error('No pending transport response');
     const { frame, resolve } = held;
@@ -155,7 +156,7 @@ Object.assign(window, {
   fixtureReceive(conversationId: string, content: string) {
     if (!signedIn) throw new Error('Fixture has not authenticated');
     seq += 1n;
-    const eventId = 'message-' + seq;
+    const eventId = '00000000-0000-4000-8000-' + seq.toString(16).padStart(12,'0');
     signedIn.storage.saveMessage({
       messageId: eventId, conversationId, senderId: 'friend', seqNumber: seq, content,
       timestamp: 1750000000000, status: MessageDeliveryStatus.DELIVERED,
@@ -163,6 +164,7 @@ Object.assign(window, {
     // The real SDK also stores the message before announcing it.
     const event = { eventId, conversationId, senderUserId: 'friend', seqNumber: seq };
     signedIn.emit('message', event as Parameters<VibeEventMap['message']>[0], content);
+    return eventId;
   },
 });
 createRoot(document.getElementById('root')!).render(<App />);
