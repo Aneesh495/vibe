@@ -216,13 +216,15 @@ export class VibeClient {
       const result = decodeAuthResult(resp.payload);
       if (result.status === 0) {
         if (!result.userId) throw new Error('Missing authenticated user identity');
-        this.authenticatedUserId = result.userId;
-        this.sessionToken = result.token;
         let storage = this.accountStores.get(result.userId);
         if (!storage) {
           storage = new VibeClientStorage(this.accountStoragePrefix(result.userId), result.userId);
           this.accountStores.set(result.userId, storage);
         }
+        await storage.refreshSharedOutbox();
+        if (generation !== this.authGeneration) throw new Error('Authentication scope changed');
+        this.authenticatedUserId = result.userId;
+        this.sessionToken = result.token;
         this.activeStorage = storage;
         this.authReady = true;
         this.emit('authenticated', result.userId, result.token);
@@ -328,7 +330,7 @@ export class VibeClient {
     const owner = this.authenticatedUserId;
     const sameScope = () => generation === this.authGeneration &&
       storage === this.activeStorage && owner === this.authenticatedUserId;
-    const durable = storage.enqueueOutbox({
+    const durable = await storage.enqueueSharedOutbox({
       clientMessageId: clientMsgId,
       commandType: CommandType.SEND_MESSAGE,
       conversationId,
@@ -339,7 +341,7 @@ export class VibeClient {
     storage.saveMessage({
       messageId,
       conversationId,
-      senderId: this.authenticatedUserId!,
+      senderId: owner!,
       seqNumber: 0n,
       content,
       timestamp: Date.now(),
@@ -455,12 +457,15 @@ export class VibeClient {
     this.drainingGeneration = generation;
     let unsettledHead = false;
     try {
+      await storage.withSharedDrain(async () => {
       while (current()) {
-        const item = storage.getPendingOutbox()[0];
+        const attempt = await storage.nextSharedOutboxAttempt();
+        if (!current()) return;
+        const item = attempt.item;
         if (!item) return;
         unsettledHead = true;
         const message = decodeQueuedSend(item, userId);
-        this.reportOutboxDurability(storage.noteOutboxAttempt(item.clientMessageId));
+        this.reportOutboxDurability(attempt.durable);
         if (!current()) return;
         const cid = this.nextCorrelationId();
         const frame = Frame.create(FrameType.COMMAND, cid, item.payload);
@@ -488,7 +493,8 @@ export class VibeClient {
         if (existing && (existing.senderId !== message.callerUserId ||
             existing.content !== message.content ||
             (accepted && existing.seqNumber !== 0n && existing.seqNumber !== ack.assignedSeq))) return;
-        const settlement = storage.settleOutbox(item.clientMessageId);
+        const settlement = await storage.settleSharedOutbox(item.clientMessageId);
+        if (!current()) return;
         if (!settlement.removed) {
           // The durable image still retains this exact command. Keep the
           // optimistic row and pause; reconcile the same receipt on retry.
@@ -513,6 +519,7 @@ export class VibeClient {
         this.reportOutboxDurability(settlement.durable);
         if (current()) this.emit('outboxSettled', message.conversationId);
       }
+      });
     } catch {
       // Transport loss, malformed response and failed acknowledgement leave the queue intact.
     } finally {
