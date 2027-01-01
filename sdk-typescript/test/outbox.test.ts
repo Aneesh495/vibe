@@ -5,7 +5,7 @@ import { VibeClientStorage, decodeQueuedSend, type OutboxItem } from '../src/sto
 import { Frame } from '../src/protocol/frame.js';
 import { BufferUtil, encodeCommand } from '../src/protocol/payloads.js';
 import { encodeSendMessageCommand } from '../src/protocol/commands.js';
-import { CommandType, EventType, FrameType, MessageDeliveryStatus } from '../src/protocol/types.js';
+import { CommandType, ErrorCode, EventType, FrameType, MessageDeliveryStatus } from '../src/protocol/types.js';
 
 const conversation = '00000000-0000-4000-8000-000000000002';
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -48,16 +48,35 @@ function auth(user: string, cid: bigint) {
   BufferUtil.writeString(v, at + 10, '');
   return Frame.create(FrameType.AUTH_RESULT, cid, new Uint8Array(buf));
 }
-function result(cid: bigint, status = 0) {
-  const bytes = new Uint8Array(23);
-  bytes[0] = status;
+function result(cid: bigint, status = 0, seq = 0n, errorCode = 0,
+    payload = new Uint8Array()) {
+  const bytes = new Uint8Array(23 + payload.length);
+  const view = new DataView(bytes.buffer);
+  view.setUint8(0, status);
+  view.setBigInt64(1, seq, false);
+  view.setUint16(17, errorCode, false);
+  view.setUint32(19, payload.length, false);
+  bytes.set(payload, 23);
   return Frame.create(FrameType.COMMAND_RESULT, cid, bytes);
+}
+function commandMessage(frame: Frame) {
+  const view = new DataView(frame.payload.buffer, frame.payload.byteOffset, frame.payload.byteLength);
+  const commandType = view.getUint16(0, false);
+  const id = BufferUtil.readString(view, 2);
+  const conv = BufferUtil.readUUID(view, id.nextOffset);
+  return decodeQueuedSend({
+    clientMessageId: id.value, commandType, conversationId: conv.value,
+    payload: frame.payload, createdAt: 0, retryCount: 0,
+  });
+}
+function success(frame: Frame, seq = 42n, identity = commandMessage(frame).messageId) {
+  return result(frame.header.correlationId, 0, seq, 0, new TextEncoder().encode(identity));
 }
 function harness(user: string, wsUrl = 'ws://localhost:9000/ws') {
   const sdk = new VibeClient({ wsUrl, deviceId: 'synthetic-device' });
   const transport = { open: true, isOpen() { return this.open; }, send() { return true; } };
   const commands: Frame[] = [];
-  let reply: (frame: Frame) => Promise<Frame> = async f => result(f.header.correlationId);
+  let reply: (frame: Frame) => Promise<Frame> = async f => success(f);
   Object.assign(sdk, {
     transport,
     async send(frame: Frame) {
@@ -153,7 +172,7 @@ test('late result from an old account cannot clear a different account queue', a
   const bob = h.sdk.storage.getPendingOutbox();
   assert.equal(bob.length, 1);
   assert.notEqual(bob[0].clientMessageId, aliceId);
-  finish(result(old.header.correlationId));
+  finish(success(old));
   await tick();
   assert.deepEqual(h.sdk.storage.getPendingOutbox(), bob);
 });
@@ -209,9 +228,7 @@ test('message delivery uses inner message identity and an earlier delivery survi
     const decoded = decodeQueuedSend(pending, 'alice');
     const event = deliveredEvent(decoded.messageId, pending.clientMessageId, decoded.content);
     const receive = (h.sdk as unknown as { handleIncomingFrame(f: Frame): void }).handleIncomingFrame;
-    const ack = result(h.commands[0].header.correlationId);
-    new DataView(ack.payload.buffer, ack.payload.byteOffset, ack.payload.byteLength)
-      .setBigInt64(1, 42n, false);
+    const ack = success(h.commands[0], 42n);
     if (eventFirst) receive.call(h.sdk, event);
     finish(ack);
     assert.equal(await sending, decoded.messageId);
@@ -259,4 +276,113 @@ test('local storage unavailability is not reported as a remote wire error', asyn
   await h.sdk.sendMessage(conversation, 'retain in memory');
   assert.equal(h.sdk.storage.getPendingOutbox().length, 1);
   assert.deepEqual(errors, [-1]);
+});
+
+test('malformed or unbound success cannot consume an exact queued send', async () => {
+  const variants: Array<[string, (f: Frame) => Frame]> = [
+    ['zero sequence', f => success(f, 0n)],
+    ['negative sequence', f => success(f, -1n)],
+    ['different UUID', f => success(f, 42n, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')],
+    ['empty identity', f => success(f, 42n, '')],
+    ['unknown rejection', f => result(f.header.correlationId, 1, -1n, 0x6abc)],
+    ['overload rejection', f => result(f.header.correlationId, 1, -1n, ErrorCode.OVERLOAD_QUEUE_FULL)],
+    ['malformed domain rejection', f => result(f.header.correlationId, 1, 0n, ErrorCode.DOMAIN_NOT_A_MEMBER)],
+    ['trailing bytes', f => {
+      const good = success(f);
+      const bytes = new Uint8Array(good.payload.length + 1);
+      bytes.set(good.payload);
+      return Frame.create(FrameType.COMMAND_RESULT, f.header.correlationId, bytes);
+    }],
+  ];
+  const failures: string[] = [];
+  for (const [label, respond] of variants) {
+    installStorage();
+    const h = harness('alice');
+    await h.sdk.login('alice', 'synthetic');
+    h.transport.open = false;
+    const id = await h.sdk.sendMessage(conversation, label);
+    const prior = h.sdk.storage.getPendingOutbox()[0];
+    h.transport.open = true;
+    h.setReply(async f => respond(f));
+    await h.sdk.login('alice', 'synthetic');
+    await tick();
+    const queued = h.sdk.storage.getPendingOutbox();
+    const row = h.sdk.storage.getMessages(conversation).find(m => m.messageId === id);
+    if (queued.length !== 1 || row?.status !== MessageDeliveryStatus.PENDING_OUTBOX) {
+      failures.push(label);
+      continue;
+    }
+    assert.deepEqual(queued[0].payload, prior.payload);
+    h.setReply(async f => success(f, 9n));
+    await h.sdk.login('alice', 'synthetic');
+    await tick();
+    assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
+    assert.equal(h.sdk.storage.getMessages(conversation).find(m => m.messageId === id)?.seqNumber, 9n);
+  }
+  assert.deepEqual(failures, []);
+});
+test('durability timeout retains the exact bytes while a specific domain rejection advances the queue', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  h.transport.open = false;
+  const a = await h.sdk.sendMessage(conversation, 'rejected membership');
+  const b = await h.sdk.sendMessage(conversation, 'later valid send');
+  const pending = h.sdk.storage.getPendingOutbox();
+  h.transport.open = true;
+  h.setReply(async f => result(f.header.correlationId, 1, -1n, ErrorCode.DURABILITY_TIMEOUT));
+  await h.sdk.login('alice', 'synthetic');
+  await tick();
+  assert.equal(h.commands.length, 1);
+  assert.deepEqual(h.sdk.storage.getPendingOutbox().map(x => x.payload), pending.map(x => x.payload));
+  h.setReply(async f => commandMessage(f).messageId === a
+    ? result(f.header.correlationId, 1, -1n, ErrorCode.DOMAIN_NOT_A_MEMBER)
+    : success(f, 10n));
+  await h.sdk.login('alice', 'synthetic');
+  await tick();
+  assert.equal(h.commands.length, 3);
+  assert.deepEqual(h.commands[1].payload, pending[0].payload);
+  assert.deepEqual(h.commands[2].payload, pending[1].payload);
+  assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
+  const rows = h.sdk.storage.getMessages(conversation);
+  assert.equal(rows.find(m => m.messageId === a)?.status, MessageDeliveryStatus.FAILED);
+  assert.equal(rows.find(m => m.messageId === b)?.status, MessageDeliveryStatus.COMMITTED);
+});
+test('a conflicting receipt cannot consume a previously delivered message', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  let finish!: (frame: Frame) => void;
+  h.setReply(() => new Promise(resolve => { finish = resolve; }));
+  const sending = h.sdk.sendMessage(conversation, 'authoritative event');
+  await tick();
+  const pending = h.sdk.storage.getPendingOutbox()[0];
+  const decoded = decodeQueuedSend(pending, 'alice');
+  const receive = (h.sdk as unknown as { handleIncomingFrame(f: Frame): void }).handleIncomingFrame;
+  receive.call(h.sdk, deliveredEvent(decoded.messageId, pending.clientMessageId, decoded.content, 42n));
+  finish(success(h.commands[0], 99n));
+  await sending;
+  assert.equal(h.sdk.storage.getPendingOutbox().length, 1);
+  const row = h.sdk.storage.getMessages(conversation)[0];
+  assert.equal(row.seqNumber, 42n);
+  assert.equal(row.status, MessageDeliveryStatus.DELIVERED);
+});
+
+test('a correlated terminal rejection does not downgrade an already delivered row', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  let finish!: (frame: Frame) => void;
+  h.setReply(() => new Promise(resolve => { finish = resolve; }));
+  const sending = h.sdk.sendMessage(conversation, 'already delivered');
+  await tick();
+  const pending = h.sdk.storage.getPendingOutbox()[0];
+  const decoded = decodeQueuedSend(pending, 'alice');
+  const receive = (h.sdk as unknown as { handleIncomingFrame(f: Frame): void }).handleIncomingFrame;
+  receive.call(h.sdk, deliveredEvent(decoded.messageId, pending.clientMessageId, decoded.content, 42n));
+  finish(result(h.commands[0].header.correlationId, 1, -1n, ErrorCode.DOMAIN_NOT_A_MEMBER));
+  await sending;
+  assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
+  assert.equal(h.sdk.storage.getMessages(conversation)[0].status, MessageDeliveryStatus.DELIVERED);
+  assert.equal(h.sdk.storage.getMessages(conversation)[0].seqNumber, 42n);
 });
