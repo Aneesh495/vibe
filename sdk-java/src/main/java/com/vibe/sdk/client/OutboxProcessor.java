@@ -95,6 +95,15 @@ public final class OutboxProcessor implements AutoCloseable {
 
                         if (resp.type() == FrameType.COMMAND_RESULT) {
                             CommandResultPayload resPayload = CommandResultPayload.decode(resp.payload().duplicate());
+                            if (resPayload.isOutcomeUncertain()) {
+                                if (item.commandType() == CommandType.SEND_MESSAGE) {
+                                    storage.resolveQueuedMessage(item, resPayload);
+                                }
+                                storage.incrementOutboxRetry(item.clientMessageId());
+                                log.warn("Outbox item {} has an uncertain durability result; retry on reconnection",
+                                        item.clientMessageId());
+                                return; // Never spin on an unresolved command in this drain.
+                            }
                             if (item.commandType() == CommandType.SEND_MESSAGE) {
                                 storage.resolveQueuedMessage(item, resPayload);
                             } else {
@@ -109,6 +118,7 @@ public final class OutboxProcessor implements AutoCloseable {
                         } else {
                             log.warn("Unexpected response to outbox item {}: {}", item.clientMessageId(), resp.type());
                             storage.incrementOutboxRetry(item.clientMessageId());
+                            return;
                         }
                     } catch (Exception e) {
                         log.warn("Failed to drain outbox item {}: {}", item.clientMessageId(), e.getMessage());
