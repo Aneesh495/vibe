@@ -540,7 +540,7 @@ class VibeClientIntegrationTest {
                 var replayEvent = replayEvents.poll(10, TimeUnit.SECONDS);
                 assertThat(replayEvent).isNotNull();
                 var replayMessage = MessageSentEvent.decode(replayEvent.eventId(), replayEvent.conversationId(),
-                        replayEvent.seqNumber(), replayEvent.senderUserId(), ByteBuffer.wrap(replayEvent.payload()));
+                        replayEvent.seqNumber(), replayEvent.senderUserId(), replayEvent.timestamp(), ByteBuffer.wrap(replayEvent.payload()));
                 assertThat(replayEvent.seqNumber()).isEqualTo(committed.assignedSeq());
                 assertThat(replayMessage.messageId()).isEqualTo(send.messageId());
                 assertThat(replayMessage.clientMessageId()).isEqualTo(original.clientMessageId());
