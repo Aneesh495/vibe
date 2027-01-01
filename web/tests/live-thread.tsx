@@ -33,7 +33,7 @@ Object.assign(window, {
     if (!row) throw new Error('Pending fixture row absent');
     signedIn.storage.saveMessage({...row, seqNumber: rejected?0n:42n,
       status: rejected?MessageDeliveryStatus.FAILED:MessageDeliveryStatus.COMMITTED});
-    signedIn.emit('outboxSettled' as never, conversationId as never);
+    signedIn.emit('outboxSettled', conversationId);
   },
   fixtureReceive(conversationId: string, content: string) {
     if (!signedIn) throw new Error('Fixture has not authenticated');
