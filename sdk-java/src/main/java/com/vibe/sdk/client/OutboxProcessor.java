@@ -1,5 +1,6 @@
 package com.vibe.sdk.client;
 
+import com.vibe.domain.command.DomainCommandCodec;
 import com.vibe.protocol.Frame;
 import com.vibe.protocol.FrameType;
 import com.vibe.protocol.payload.CommandPayload;
@@ -10,12 +11,14 @@ import com.vibe.sdk.storage.SqliteClientStorage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -25,7 +28,6 @@ public final class OutboxProcessor implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxProcessor.class);
 
-    private final SqliteClientStorage storage;
     private final VibeClient client;
     private final ExecutorService drainExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "vibe-outbox-drainer");
@@ -34,8 +36,7 @@ public final class OutboxProcessor implements AutoCloseable {
     });
     private final AtomicBoolean draining = new AtomicBoolean(false);
 
-    public OutboxProcessor(SqliteClientStorage storage, VibeClient client) {
-        this.storage = storage;
+    public OutboxProcessor(VibeClient client) {
         this.client = client;
     }
 
@@ -43,29 +44,38 @@ public final class OutboxProcessor implements AutoCloseable {
      * Triggers asynchronous draining of any pending items in the offline outbox.
      */
     public void triggerDrain() {
-        if (!client.isAuthenticated()) {
-            return;
-        }
-
+        VibeClient.LocalSession expected = client.activeSession();
+        if (expected == null) return;
         if (draining.compareAndSet(false, true)) {
-            drainExecutor.submit(this::drainLoop);
+            try {
+                drainExecutor.submit(() -> drainLoop(expected));
+            } catch (RejectedExecutionException closed) {
+                draining.set(false);
+            }
         }
     }
 
-    private void drainLoop() {
+    private void drainLoop(VibeClient.LocalSession expected) {
+        SqliteClientStorage storage = expected.storage();
         try {
-            while (client.isAuthenticated()) {
+            while (client.activeSession() == expected) {
                 List<OutboxItem> pending = storage.getPendingOutbox();
                 if (pending.isEmpty()) {
                     break;
                 }
 
                 for (OutboxItem item : pending) {
-                    if (!client.isAuthenticated()) {
-                        break;
-                    }
+                    if (client.activeSession() != expected) break;
 
                     try {
+                        var command = DomainCommandCodec.decode(ByteBuffer.wrap(item.payload()));
+                        if (!expected.userId().equals(command.callerUserId()) ||
+                                !client.config().deviceId().equals(command.callerDeviceId()) ||
+                                !item.clientMessageId().equals(command.clientMessageId()) ||
+                                item.commandType() != command.type()) {
+                            log.warn("Retaining outbox command with mismatched authenticated identity");
+                            return;
+                        }
                         if (item.commandType() == CommandType.SEND_MESSAGE
                                 && !storage.isCurrentQueuedMessage(item)) {
                             continue;
@@ -80,7 +90,7 @@ public final class OutboxProcessor implements AutoCloseable {
                         long correlationId = client.nextCorrelationId();
                         Frame frame = Frame.create(FrameType.COMMAND, correlationId, cmdPayload.encode());
 
-                        CompletableFuture<Frame> responseFuture = client.sendRequest(frame, correlationId);
+                        CompletableFuture<Frame> responseFuture = client.sendForSession(expected, frame, correlationId);
                         Frame resp = responseFuture.get(10, TimeUnit.SECONDS);
 
                         if (resp.type() == FrameType.COMMAND_RESULT) {
@@ -116,6 +126,10 @@ public final class OutboxProcessor implements AutoCloseable {
             log.error("Error in outbox drain loop: {}", e.getMessage(), e);
         } finally {
             draining.set(false);
+            // A different authenticated account/session may have arrived
+            // while an older drain was unwinding. Never reuse its storage.
+            VibeClient.LocalSession current = client.activeSession();
+            if (current != null && current != expected) triggerDrain();
         }
     }
 

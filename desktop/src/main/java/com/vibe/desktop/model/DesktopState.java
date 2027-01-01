@@ -51,9 +51,22 @@ public final class DesktopState implements VibeClientListener {
             this.client.removeListener(this);
         }
         this.client = client;
+        clearAccountModels();
         if (this.client != null) {
             this.client.addListener(this);
         }
+    }
+
+    private void clearAccountModels() {
+        selectedConversation = null;
+        VibeClient source = client;
+        SwingUtilities.invokeLater(() -> {
+            if (client != source) return;
+            conversationListModel.clear();
+            messageListModel.clear();
+            contactsListModel.clear();
+            notifyStateChanged();
+        });
     }
 
     public VibeClient getClient() {
@@ -103,10 +116,14 @@ public final class DesktopState implements VibeClientListener {
     }
 
     public void refreshConversations() {
-        if (client == null) return;
+        VibeClient source = client;
+        if (source == null) return;
+        String user = source.authenticatedUserId();
+        if (user == null) return;
         SwingUtilities.invokeLater(() -> {
+            if (client != source || !Objects.equals(user, source.authenticatedUserId())) return;
             try {
-                List<StoredConversation> list = client.storage().getAllConversations();
+                List<StoredConversation> list = source.storage().getAllConversations();
                 conversationListModel.clear();
                 for (StoredConversation c : list) {
                     conversationListModel.addElement(c);
@@ -119,14 +136,19 @@ public final class DesktopState implements VibeClientListener {
     }
 
     public void refreshMessagesForSelected() {
-        if (client == null || selectedConversation == null) {
-            SwingUtilities.invokeLater(messageListModel::clear);
+        VibeClient source = client;
+        StoredConversation selected = selectedConversation;
+        if (source == null || selected == null) {
+            SwingUtilities.invokeLater(() -> { if (selectedConversation == null) messageListModel.clear(); });
             return;
         }
-
+        String user = source.authenticatedUserId();
+        if (user == null) return;
         SwingUtilities.invokeLater(() -> {
+            if (client != source || selectedConversation != selected ||
+                    !Objects.equals(user, source.authenticatedUserId())) return;
             try {
-                List<StoredMessage> messages = client.storage().getMessages(selectedConversation.conversationId(), 100, 0);
+                List<StoredMessage> messages = source.storage().getMessages(selected.conversationId(), 100, 0);
                 messageListModel.clear();
                 // SQLite returns DESC order, so reverse to display chronologically in chat thread
                 for (int i = messages.size() - 1; i >= 0; i--) {
@@ -140,10 +162,14 @@ public final class DesktopState implements VibeClientListener {
     }
 
     public void refreshContacts() {
-        if (client == null) return;
+        VibeClient source = client;
+        if (source == null) return;
+        String user = source.authenticatedUserId();
+        if (user == null) return;
         SwingUtilities.invokeLater(() -> {
+            if (client != source || !Objects.equals(user, source.authenticatedUserId())) return;
             try {
-                List<StoredContact> contacts = client.storage().getAllContacts();
+                List<StoredContact> contacts = source.storage().getAllContacts();
                 contactsListModel.clear();
                 for (StoredContact c : contacts) {
                     contactsListModel.addElement(c);
@@ -177,6 +203,9 @@ public final class DesktopState implements VibeClientListener {
     @Override
     public void onConnectionStateChanged(ConnectionState state) {
         this.connectionState = state;
+        if (state == ConnectionState.CLOSED && client != null && client.authenticatedUserId() == null) {
+            clearAccountModels();
+        }
         appendFrameLog("SYS", "STATE_CHANGED", 0, 0, "Connection state -> " + state);
         SwingUtilities.invokeLater(this::notifyStateChanged);
     }
@@ -184,6 +213,7 @@ public final class DesktopState implements VibeClientListener {
     @Override
     public void onAuthenticated(String userId, String token) {
         appendFrameLog("SYS", "AUTH_SUCCESS", 0, 0, "Authenticated userId=" + userId);
+        clearAccountModels();
         refreshConversations();
         refreshContacts();
     }

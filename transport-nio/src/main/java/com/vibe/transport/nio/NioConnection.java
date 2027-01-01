@@ -331,7 +331,7 @@ public final class NioConnection implements TransportConnection {
             sslHandler.close(channel);
         }
 
-        reactor.submitTask(() -> {
+        Runnable release = () -> {
             try {
                 if (selectionKey != null) {
                     selectionKey.cancel();
@@ -348,7 +348,12 @@ public final class NioConnection implements TransportConnection {
                     connectionListener.onClosed(this, cause);
                 }
             }
-        });
+        };
+        // Closing a stopped or saturated reactor must still close the actual
+        // socket. SelectionKey cancellation and channel close are thread-safe.
+        if (!reactor.submitTask(release)) {
+            release.run();
+        }
     }
 
     public void close() {

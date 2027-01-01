@@ -22,6 +22,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.sql.SQLException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,7 +42,10 @@ public final class VibeClient implements AutoCloseable {
 
     private final VibeClientConfig config;
     private final NioClientTransport transport;
-    private final SqliteClientStorage storage;
+    // Each authenticated account/server/device tuple owns a separate database.
+    // Async operations capture the immutable session rather than a mutable cache.
+    record LocalSession(String userId, String username, String token, SqliteClientStorage storage) {}
+    private final Map<String, SqliteClientStorage> accountStores = new HashMap<>();
     private final OutboxProcessor outboxProcessor;
 
     private final List<VibeClientListener> listeners = new CopyOnWriteArrayList<>();
@@ -61,16 +66,45 @@ public final class VibeClient implements AutoCloseable {
 
     private volatile TransportConnection connection;
     private volatile ConnectionState connectionState = ConnectionState.CLOSED;
-    private volatile String authenticatedUserId;
-    private volatile String authenticatedUsername;
-    private volatile String sessionToken;
+    private volatile LocalSession session;
+    private volatile TransportConnection authenticatedConnection;
+    private long authGeneration;
+    private boolean authenticationInFlight;
     private volatile int reconnectAttempts = 0;
 
     public VibeClient(VibeClientConfig config) throws SQLException, IOException {
         this.config = config;
         this.transport = new NioClientTransport(config.sslContext(), Executors.newVirtualThreadPerTaskExecutor());
-        this.storage = new SqliteClientStorage(config.storageDir(), "vibe-client-" + config.deviceId());
-        this.outboxProcessor = new OutboxProcessor(storage, this);
+        this.outboxProcessor = new OutboxProcessor(this);
+    }
+
+    private static void hashField(MessageDigest digest, String field) {
+        byte[] bytes = field.getBytes(StandardCharsets.UTF_8);
+        digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());
+        digest.update(bytes);
+    }
+
+    // Length-prefixed identity fields avoid delimiter ambiguity. Do not open
+    // or automatically migrate the old device-only database: its account
+    // provenance is not known.
+    private SqliteClientStorage accountStorage(String userId) throws SQLException, IOException {
+        final String key;
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            hashField(digest, config.host().toLowerCase(Locale.ROOT));
+            hashField(digest, Integer.toString(config.port()));
+            hashField(digest, Boolean.toString(config.tlsEnabled()));
+            hashField(digest, config.deviceId());
+            hashField(digest, userId);
+            key = "vibe-account-" + HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 is required", impossible);
+        }
+        SqliteClientStorage existing = accountStores.get(key);
+        if (existing != null) return existing;
+        SqliteClientStorage opened = new SqliteClientStorage(config.storageDir(), key);
+        accountStores.put(key, opened);
+        return opened;
     }
 
     public synchronized CompletableFuture<Void> start() {
@@ -109,28 +143,42 @@ public final class VibeClient implements AutoCloseable {
         transport.connect(config.host(), config.port(), this::onFrameReceived, new ConnectionListener() {
             @Override
             public void onConnected(TransportConnection conn) {
-                connection = conn;
-                connecting.set(false);
-                reconnectAttempts = 0;
-                log.info("TCP connection established with server");
-                setConnectionState(ConnectionState.HANDSHAKING_PROTOCOL);
-                sendProtocolHandshake();
-                connectFuture.complete(null);
+                synchronized (VibeClient.this) {
+                    if (!running.get()) {
+                        conn.close();
+                        connectFuture.completeExceptionally(new IOException("Client closed"));
+                        return;
+                    }
+                    connection = conn;
+                    authenticatedConnection = null;
+                    connecting.set(false);
+                    reconnectAttempts = 0;
+                    log.info("TCP connection established with server");
+                    setConnectionState(ConnectionState.HANDSHAKING_PROTOCOL);
+                    sendProtocolHandshake();
+                    connectFuture.complete(null);
+                }
             }
 
             @Override
             public void onStateChanged(TransportConnection conn, ConnectionState oldState, ConnectionState newState) {
-                setConnectionState(newState);
+                synchronized (VibeClient.this) {
+                    if (connection == conn) setConnectionState(newState);
+                }
             }
 
             @Override
             public void onClosed(TransportConnection conn, Throwable cause) {
-                connection = null;
-                connecting.set(false);
-                setConnectionState(ConnectionState.CLOSED);
-                failPendingRequests(cause != null ? cause : new IOException("Connection closed"));
-                if (running.get()) {
-                    scheduleReconnect();
+                synchronized (VibeClient.this) {
+                    if (connection != conn) return;
+                    connection = null;
+                    authenticatedConnection = null;
+                    authenticationInFlight = false;
+                    authGeneration++;
+                    connecting.set(false);
+                    setConnectionState(ConnectionState.CLOSED);
+                    failPendingRequests(cause != null ? cause : new IOException("Connection closed"));
+                    if (running.get()) scheduleReconnect();
                 }
             }
         }).exceptionally(ex -> {
@@ -165,6 +213,7 @@ public final class VibeClient implements AutoCloseable {
             return;
         }
 
+        TransportConnection owner = connection;
         long cid = nextCorrelationId();
         HandshakePayload payload = new HandshakePayload(1, config.clientVersion(), config.deviceId(), 0);
         Frame frame = Frame.create(FrameType.HANDSHAKE, cid, payload.encode());
@@ -172,8 +221,8 @@ public final class VibeClient implements AutoCloseable {
             if (error == null && ack.type() == FrameType.HANDSHAKE_ACK) {
                 log.info("Handshake ACK received from server");
                 // If we have an existing session token, try resuming session
-                if (sessionToken != null && authenticatedUsername != null) {
-                    resumeSession();
+                synchronized (VibeClient.this) {
+                    if (connection == owner && session != null) resumeSession();
                 }
             } else if (error != null) {
                 log.warn("Handshake error: {}", error.getMessage());
@@ -181,39 +230,49 @@ public final class VibeClient implements AutoCloseable {
         });
     }
 
-    private void resumeSession() {
-        if (sessionToken == null || authenticatedUserId == null || authenticatedUsername == null) {
-            return;
-        }
+    private synchronized void resumeSession() {
+        LocalSession expected = session;
+        TransportConnection owner = connection;
+        long generation = authGeneration;
+        if (expected == null || owner == null || expected.token() == null || authenticationInFlight) return;
+        authenticationInFlight = true;
 
         long cid = nextCorrelationId();
-        AuthenticatePayload payload = AuthenticatePayload.withToken(authenticatedUsername, sessionToken, config.deviceId());
+        AuthenticatePayload payload = AuthenticatePayload.withToken(expected.username(), expected.token(), config.deviceId());
         Frame frame = Frame.create(FrameType.AUTHENTICATE, cid, payload.encode());
         sendRequest(frame, cid).whenComplete((res, error) -> {
-            if (error == null && res.type() == FrameType.AUTH_RESULT) {
+            synchronized (VibeClient.this) {
+                if (connection != owner || session != expected || authGeneration != generation) return;
+                authenticationInFlight = false;
+                if (error != null || res.type() != FrameType.AUTH_RESULT) {
+                    owner.close();
+                    return;
+                }
                 AuthResultPayload result = AuthResultPayload.decode(res.payload().duplicate());
-                if (result.isSuccess()) {
+                if (result.isSuccess() && expected.userId().equals(result.userId())) {
+                    authenticatedConnection = owner;
                     setConnectionState(ConnectionState.ESTABLISHED);
-                    log.info("Successfully resumed authenticated session for user {}", authenticatedUserId);
-                    resubscribeConversations();
+                    log.info("Successfully resumed authenticated session for user {}", expected.userId());
+                    resubscribeConversations(expected);
                     outboxProcessor.triggerDrain();
                 } else {
-                    log.warn("Session resume rejected: {}", result.errorMessage());
-                    sessionToken = null;
+                    log.warn("Session resume rejected or mismatched account");
+                    session = null;
+                    authenticatedConnection = null;
+                    authGeneration++;
+                    owner.close();
                 }
             }
         });
     }
 
-    private void resubscribeConversations() {
+    private void resubscribeConversations(LocalSession expected) {
         try {
-            List<StoredConversation> convs = storage.getAllConversations();
+            List<StoredConversation> convs = expected.storage().getAllConversations();
             for (StoredConversation conv : convs) {
                 SubscribePayload sub = new SubscribePayload(conv.conversationId(), conv.lastSeq(), 100);
                 long cid = nextCorrelationId();
-                if (connection != null && connection.isOpen()) {
-                    connection.send(Frame.create(FrameType.SUBSCRIBE, cid, sub.encode()));
-                }
+                sendFrameForSession(expected, Frame.create(FrameType.SUBSCRIBE, cid, sub.encode()));
             }
         } catch (Exception e) {
             log.warn("Error re-subscribing to conversations: {}", e.getMessage());
@@ -230,13 +289,18 @@ public final class VibeClient implements AutoCloseable {
 
     // --- Authentication APIs ---
 
-    public CompletableFuture<AuthResultPayload> register(
+    public synchronized CompletableFuture<AuthResultPayload> register(
             String username,
             String password,
             String displayName,
             String bio,
             String avatarUrl
     ) {
+        if (session != null || authenticationInFlight) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Log out before registering another account"));
+        }
+        long registrationGeneration = authGeneration;
+        TransportConnection registrationConnection = connection;
         String clientMsgId = "reg-" + UUID.randomUUID();
         String userId = "u-" + UUID.randomUUID();
         RegisterUserCommand cmd = new RegisterUserCommand(
@@ -258,8 +322,13 @@ public final class VibeClient implements AutoCloseable {
             if (resFrame.type() == FrameType.COMMAND_RESULT) {
                 CommandResultPayload res = CommandResultPayload.decode(resFrame.payload().duplicate());
                 if (res.isSuccess()) {
-                    // Auto login after registration
-                    return login(username, password);
+                    // A stale registration response cannot choose an account.
+                    synchronized (VibeClient.this) {
+                        if (connection != registrationConnection || authGeneration != registrationGeneration) {
+                            return CompletableFuture.failedFuture(new IOException("Registration superseded"));
+                        }
+                        return login(username, password);
+                    }
                 } else {
                     String errorMsg = new String(res.payload(), StandardCharsets.UTF_8);
                     return CompletableFuture.completedFuture(AuthResultPayload.failure(res.errorCode(), errorMsg));
@@ -270,40 +339,96 @@ public final class VibeClient implements AutoCloseable {
         });
     }
 
-    public CompletableFuture<AuthResultPayload> login(String username, String password) {
+    public synchronized CompletableFuture<AuthResultPayload> login(String username, String password) {
+        TransportConnection owner = connection;
+        if (owner == null || !owner.isOpen()) {
+            return CompletableFuture.failedFuture(new IOException("Not connected to server"));
+        }
+        if (authenticationInFlight) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Authentication already in progress"));
+        }
+        if (session != null && !session.username().equals(username)) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Log out and reconnect before switching accounts"));
+        }
+        // An explicit authentication attempt revokes previous online and
+        // local-send authority until this exact connection proves identity.
+        long generation = ++authGeneration;
+        session = null;
+        authenticatedConnection = null;
+        authenticationInFlight = true;
+        clearActiveDownloads(new IOException("Authentication changed"));
         long cid = nextCorrelationId();
         AuthenticatePayload payload = AuthenticatePayload.withPassword(username, password, config.deviceId());
         Frame frame = Frame.create(FrameType.AUTHENTICATE, cid, payload.encode());
 
         return sendRequest(frame, cid).thenApply(resFrame -> {
-            if (resFrame.type() == FrameType.AUTH_RESULT) {
+            synchronized (VibeClient.this) {
+                if (connection != owner || generation != authGeneration) {
+                    throw new CompletionException(new IOException("Authentication superseded"));
+                }
+                authenticationInFlight = false;
+                if (resFrame.type() != FrameType.AUTH_RESULT) {
+                    owner.close();
+                    throw new IllegalStateException("Unexpected response to AUTH: " + resFrame.type());
+                }
                 AuthResultPayload result = AuthResultPayload.decode(resFrame.payload().duplicate());
-                if (result.isSuccess()) {
-                    this.authenticatedUserId = result.userId();
-                    this.authenticatedUsername = username;
-                    this.sessionToken = result.token();
+                if (!result.isSuccess()) {
+                    owner.close();
+                    return result;
+                }
+                try {
+                    if (result.userId() == null || result.userId().isEmpty()) {
+                        throw new IOException("Missing authenticated user identity");
+                    }
+                    SqliteClientStorage storage = accountStorage(result.userId());
+                    LocalSession accepted = new LocalSession(result.userId(), username, result.token(), storage);
+                    session = accepted;
+                    authenticatedConnection = owner;
                     setConnectionState(ConnectionState.ESTABLISHED);
                     log.info("User {} logged in successfully", username);
                     for (VibeClientListener l : listeners) {
                         l.onAuthenticated(result.userId(), result.token());
                     }
-                    resubscribeConversations();
+                    resubscribeConversations(accepted);
                     outboxProcessor.triggerDrain();
+                } catch (SQLException | IOException error) {
+                    session = null;
+                    authenticatedConnection = null;
+                    owner.close();
+                    throw new CompletionException(error);
                 }
                 return result;
-            } else {
-                throw new IllegalStateException("Unexpected response to AUTH: " + resFrame.type());
+            }
+        }).whenComplete((result, error) -> {
+            if (error != null) {
+                synchronized (VibeClient.this) {
+                    if (connection == owner && authGeneration == generation) {
+                        authenticationInFlight = false;
+                        session = null;
+                        authenticatedConnection = null;
+                        owner.close();
+                    }
+                }
             }
         });
     }
 
     public CompletableFuture<Void> logout() {
-        this.authenticatedUserId = null;
-        this.authenticatedUsername = null;
-        this.sessionToken = null;
-        if (connection != null && connection.isOpen()) {
-            connection.close();
+        TransportConnection owner;
+        synchronized (this) {
+            authGeneration++;
+            session = null;
+            authenticatedConnection = null;
+            authenticationInFlight = false;
+            clearActiveDownloads(new IOException("Logged out"));
+            owner = connection;
+            connection = null;
+            connecting.set(false);
+            setConnectionState(ConnectionState.CLOSED);
+            failPendingRequests(new IOException("Logged out"));
         }
+        if (owner != null && owner.isOpen()) owner.close();
+        if (running.get()) scheduleReconnect();
         return CompletableFuture.completedFuture(null);
     }
 
@@ -314,17 +439,17 @@ public final class VibeClient implements AutoCloseable {
             String title,
             List<String> memberUserIds
     ) {
-        ensureAuthenticated();
+        LocalSession active = requireOnlineSession();
         UUID convId = UUID.randomUUID();
         String clientMsgId = "c-" + UUID.randomUUID();
         List<String> allMembers = new ArrayList<>(memberUserIds);
-        if (!allMembers.contains(authenticatedUserId)) {
-            allMembers.add(authenticatedUserId);
+        if (!allMembers.contains(active.userId())) {
+            allMembers.add(active.userId());
         }
 
         CreateConversationCommand cmd = new CreateConversationCommand(
                 UUID.randomUUID(), System.currentTimeMillis(),
-                authenticatedUserId, config.deviceId(), clientMsgId,
+                active.userId(), config.deviceId(), clientMsgId,
                 convId, type, title, allMembers
         );
 
@@ -336,18 +461,16 @@ public final class VibeClient implements AutoCloseable {
         long cid = nextCorrelationId();
         Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
 
-        return sendRequest(frame, cid).thenApply(resFrame -> {
+        return sendForSession(active, frame, cid).thenApply(resFrame -> {
             CommandResultPayload result = CommandResultPayload.decode(resFrame.payload().duplicate());
             if (result.isSuccess()) {
                 try {
-                    storage.saveConversation(new StoredConversation(
+                    active.storage().saveConversation(new StoredConversation(
                             convId, type, title, System.currentTimeMillis(), 0, 0
                     ));
                     // Subscribe to events
                     SubscribePayload sub = new SubscribePayload(convId, 0, 100);
-                    if (connection != null && connection.isOpen()) {
-                        connection.send(Frame.create(FrameType.SUBSCRIBE, nextCorrelationId(), sub.encode()));
-                    }
+                    sendFrameForSession(active, Frame.create(FrameType.SUBSCRIBE, nextCorrelationId(), sub.encode()));
                 } catch (Exception e) {
                     log.warn("Failed to cache newly created conversation: {}", e.getMessage());
                 }
@@ -370,14 +493,17 @@ public final class VibeClient implements AutoCloseable {
             AttachmentInfo attachment,
             UUID replyToMessageId
     ) {
-        ensureAuthenticated();
+        LocalSession active = session;
+        if (active == null || !running.get()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("No verified local account"));
+        }
         UUID messageId = UUID.randomUUID();
         String clientMsgId = "m-" + UUID.randomUUID();
         long now = System.currentTimeMillis();
 
         SendMessageCommand cmd = new SendMessageCommand(
                 UUID.randomUUID(), now,
-                authenticatedUserId, config.deviceId(), clientMsgId,
+                active.userId(), config.deviceId(), clientMsgId,
                 messageId, conversationId, content, attachment, replyToMessageId
         );
 
@@ -391,7 +517,7 @@ public final class VibeClient implements AutoCloseable {
                 clientMsgId, CommandType.SEND_MESSAGE, conversationId, payloadBytes, now, 0
         );
         try {
-            storage.persistPendingMessage(new StoredMessage(
+            active.storage().persistPendingMessage(new StoredMessage(
                     messageId, conversationId, cmd.callerUserId(), 0,
                     cmd.content(), now, MessageDeliveryStatus.PENDING_OUTBOX,
                     attachment != null ? attachment.attachmentId() : null,
@@ -404,9 +530,9 @@ public final class VibeClient implements AutoCloseable {
         }
 
         // If not connected, outbox processor will drain when connection restores
-        if (connection == null || !connection.isOpen()) {
+        if (activeSession() != active) {
             return CompletableFuture.completedFuture(
-                    CommandResultPayload.success(0L, now, messageId.toString().getBytes(StandardCharsets.UTF_8))
+                    CommandResultPayload.success(0L, 0L, messageId.toString().getBytes(StandardCharsets.UTF_8))
             );
         }
 
@@ -414,13 +540,13 @@ public final class VibeClient implements AutoCloseable {
         long cid = nextCorrelationId();
         Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
 
-        return sendRequest(frame, cid).thenApply(resFrame -> {
+        return sendForSession(active, frame, cid).thenApply(resFrame -> {
             if (resFrame.type() != FrameType.COMMAND_RESULT) {
                 throw new CompletionException(new IOException("Unexpected response to send command"));
             }
             CommandResultPayload result = CommandResultPayload.decode(resFrame.payload().duplicate());
             try {
-                storage.resolveQueuedMessage(item, result.isSuccess());
+                active.storage().resolveQueuedMessage(item, result.isSuccess());
             } catch (SQLException e) {
                 // The server result remains authoritative. A failed local
                 // transaction keeps the exact command queued for reconciliation.
@@ -431,11 +557,11 @@ public final class VibeClient implements AutoCloseable {
     }
 
     public CompletableFuture<CommandResultPayload> addReaction(UUID conversationId, UUID messageId, String emoji) {
-        ensureAuthenticated();
+        LocalSession active = requireOnlineSession();
         String clientMsgId = "r-" + UUID.randomUUID();
         AddReactionCommand cmd = new AddReactionCommand(
                 UUID.randomUUID(), System.currentTimeMillis(),
-                authenticatedUserId, config.deviceId(), clientMsgId,
+                active.userId(), config.deviceId(), clientMsgId,
                 conversationId, messageId, emoji
         );
 
@@ -447,13 +573,13 @@ public final class VibeClient implements AutoCloseable {
         long cid = nextCorrelationId();
         Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
 
-        return sendRequest(frame, cid).thenApply(resFrame ->
+        return sendForSession(active, frame, cid).thenApply(resFrame ->
                 CommandResultPayload.decode(resFrame.payload().duplicate())
         );
     }
 
-    public CompletableFuture<Void> sendReadReceipt(UUID conversationId, long readSeq) {
-        if (connection == null || !connection.isOpen()) {
+    public synchronized CompletableFuture<Void> sendReadReceipt(UUID conversationId, long readSeq) {
+        if (!isAuthenticated()) {
             return CompletableFuture.completedFuture(null);
         }
         AcknowledgePayload ack = AcknowledgePayload.read(conversationId, readSeq);
@@ -462,8 +588,8 @@ public final class VibeClient implements AutoCloseable {
         return CompletableFuture.completedFuture(null);
     }
 
-    public CompletableFuture<Void> sendTyping(UUID conversationId, boolean typing) {
-        if (connection == null || !connection.isOpen()) {
+    public synchronized CompletableFuture<Void> sendTyping(UUID conversationId, boolean typing) {
+        if (!isAuthenticated()) {
             return CompletableFuture.completedFuture(null);
         }
         CancelPayload cancel = new CancelPayload(nextCorrelationId(), typing ? "typing_start" : "typing_stop");
@@ -472,11 +598,11 @@ public final class VibeClient implements AutoCloseable {
     }
 
     public CompletableFuture<CommandResultPayload> addFriend(String targetUserId) {
-        ensureAuthenticated();
+        LocalSession active = requireOnlineSession();
         String clientMsgId = "f-" + UUID.randomUUID();
         FriendUserCommand cmd = new FriendUserCommand(
                 UUID.randomUUID(), System.currentTimeMillis(),
-                authenticatedUserId, config.deviceId(), clientMsgId, targetUserId
+                active.userId(), config.deviceId(), clientMsgId, targetUserId
         );
 
         ByteBuffer buf = cmd.encode();
@@ -487,17 +613,17 @@ public final class VibeClient implements AutoCloseable {
         long cid = nextCorrelationId();
         Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
 
-        return sendRequest(frame, cid).thenApply(resFrame ->
+        return sendForSession(active, frame, cid).thenApply(resFrame ->
                 CommandResultPayload.decode(resFrame.payload().duplicate())
         );
     }
 
     public CompletableFuture<CommandResultPayload> blockUser(String targetUserId) {
-        ensureAuthenticated();
+        LocalSession active = requireOnlineSession();
         String clientMsgId = "b-" + UUID.randomUUID();
         BlockUserCommand cmd = new BlockUserCommand(
                 UUID.randomUUID(), System.currentTimeMillis(),
-                authenticatedUserId, config.deviceId(), clientMsgId, targetUserId
+                active.userId(), config.deviceId(), clientMsgId, targetUserId
         );
 
         ByteBuffer buf = cmd.encode();
@@ -508,7 +634,7 @@ public final class VibeClient implements AutoCloseable {
         long cid = nextCorrelationId();
         Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
 
-        return sendRequest(frame, cid).thenApply(resFrame ->
+        return sendForSession(active, frame, cid).thenApply(resFrame ->
                 CommandResultPayload.decode(resFrame.payload().duplicate())
         );
     }
@@ -520,7 +646,7 @@ public final class VibeClient implements AutoCloseable {
             String mimeType,
             AttachmentProgressListener progressListener
     ) {
-        ensureAuthenticated();
+        LocalSession active = requireOnlineSession();
         return CompletableFuture.supplyAsync(() -> {
             try {
                 if (!Files.exists(filePath)) {
@@ -554,7 +680,9 @@ public final class VibeClient implements AutoCloseable {
 
                         long cid = nextCorrelationId();
                         Frame frame = Frame.create(FrameType.ATTACHMENT_CHUNK, cid, payload.encode());
-                        connection.send(frame);
+                        if (!sendFrameForSession(active, frame)) {
+                            throw new IOException("Attachment session changed");
+                        }
 
                         bytesSent += bytesRead;
                         chunkIndex++;
@@ -585,7 +713,7 @@ public final class VibeClient implements AutoCloseable {
             Path destinationFile,
             AttachmentProgressListener progressListener
     ) {
-        ensureAuthenticated();
+        LocalSession active = requireOnlineSession();
         CompletableFuture<Path> future = new CompletableFuture<>();
         activeDownloads.put(attachmentId, future);
         if (progressListener != null) {
@@ -596,22 +724,33 @@ public final class VibeClient implements AutoCloseable {
         long cid = nextCorrelationId();
         AttachmentChunkPayload reqPayload = new AttachmentChunkPayload(attachmentId, 0, 0, 0, new byte[0]);
         Frame frame = Frame.create(FrameType.ATTACHMENT_CHUNK, cid, reqPayload.encode());
-        connection.send(frame);
-
+        if (!sendFrameForSession(active, frame)) {
+            activeDownloads.remove(attachmentId);
+            downloadListeners.remove(attachmentId);
+            downloadBytesReceived.remove(attachmentId);
+            future.completeExceptionally(new IOException("Attachment session changed"));
+        }
         return future;
     }
 
     // --- Internal Frame Dispatcher ---
 
-    private void onFrameReceived(TransportConnection conn, Frame frame) {
+    private synchronized void onFrameReceived(TransportConnection conn, Frame frame) {
+        if (connection != conn) return;
         CompletableFuture<Frame> pending = pendingRequests.remove(frame.correlationId());
         if (pending != null) {
             pending.complete(frame);
         }
 
         switch (frame.type()) {
-            case CONVERSATION_EVENT -> handleConversationEvent(frame);
-            case ATTACHMENT_CHUNK -> handleAttachmentChunk(frame);
+            case CONVERSATION_EVENT -> {
+                LocalSession active = activeSession();
+                if (active != null) handleConversationEvent(frame, active);
+            }
+            case ATTACHMENT_CHUNK -> {
+                LocalSession active = activeSession();
+                if (active != null) handleAttachmentChunk(frame, active);
+            }
             case HEARTBEAT -> log.trace("Received server heartbeat");
             case ERROR -> {
                 ErrorPayload err = ErrorPayload.decode(frame.payload().duplicate());
@@ -624,7 +763,7 @@ public final class VibeClient implements AutoCloseable {
         }
     }
 
-    private void handleConversationEvent(Frame frame) {
+    private void handleConversationEvent(Frame frame, LocalSession active) {
         try {
             ConversationEventPayload event = ConversationEventPayload.decode(frame.payload().duplicate());
 
@@ -639,7 +778,7 @@ public final class VibeClient implements AutoCloseable {
                     String attName = mse.attachment() != null ? mse.attachment().fileName() : null;
                     long attSize = mse.attachment() != null ? mse.attachment().sizeBytes() : 0L;
 
-                    storage.saveMessage(new StoredMessage(
+                    active.storage().saveMessage(new StoredMessage(
                             mse.messageId(),
                             event.conversationId(),
                             event.senderUserId(),
@@ -649,17 +788,15 @@ public final class VibeClient implements AutoCloseable {
                             MessageDeliveryStatus.DELIVERED,
                             attId, attName, attSize
                     ));
-                    storage.updateConversationLastSeq(event.conversationId(), event.seqNumber());
+                    active.storage().updateConversationLastSeq(event.conversationId(), event.seqNumber());
                 } catch (Exception e) {
                     log.warn("Failed to decode MessageSentEvent payload: {}", e.getMessage());
                 }
             }
 
             // Send delivery acknowledgment back to server
-            if (connection != null && connection.isOpen()) {
-                AcknowledgePayload ack = AcknowledgePayload.delivered(event.conversationId(), event.seqNumber());
-                connection.send(Frame.create(FrameType.ACKNOWLEDGE, nextCorrelationId(), ack.encode()));
-            }
+            AcknowledgePayload ack = AcknowledgePayload.delivered(event.conversationId(), event.seqNumber());
+            sendFrameForSession(active, Frame.create(FrameType.ACKNOWLEDGE, nextCorrelationId(), ack.encode()));
 
             for (VibeClientListener l : listeners) {
                 l.onMessageReceived(event);
@@ -669,7 +806,7 @@ public final class VibeClient implements AutoCloseable {
         }
     }
 
-    private void handleAttachmentChunk(Frame frame) {
+    private void handleAttachmentChunk(Frame frame, LocalSession active) {
         try {
             AttachmentChunkPayload chunk = AttachmentChunkPayload.decode(frame.payload().duplicate());
             UUID attId = chunk.attachmentId();
@@ -678,8 +815,10 @@ public final class VibeClient implements AutoCloseable {
                 return;
             }
 
-            Path tempTarget = config.storageDir().resolve("att-" + attId + ".tmp");
-            Files.createDirectories(config.storageDir());
+            Path accountDir = active.storage().databasePath().resolveSibling(
+                    active.storage().databasePath().getFileName() + ".attachments");
+            Files.createDirectories(accountDir);
+            Path tempTarget = accountDir.resolve("att-" + attId + ".tmp");
 
             try (FileChannel fc = FileChannel.open(tempTarget,
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
@@ -695,7 +834,7 @@ public final class VibeClient implements AutoCloseable {
             }
 
             if (chunk.chunkIndex() >= chunk.totalChunks() - 1) {
-                Path finalPath = config.storageDir().resolve("att-" + attId + ".bin");
+                Path finalPath = accountDir.resolve("att-" + attId + ".bin");
                 Files.move(tempTarget, finalPath);
                 if (l != null) {
                     l.onComplete(attId);
@@ -710,7 +849,23 @@ public final class VibeClient implements AutoCloseable {
         }
     }
 
-    public CompletableFuture<Frame> sendRequest(Frame frame, long correlationId) {
+    synchronized LocalSession activeSession() {
+        return isAuthenticated() ? session : null;
+    }
+
+    synchronized CompletableFuture<Frame> sendForSession(LocalSession expected, Frame frame, long cid) {
+        if (expected == null || activeSession() != expected) {
+            return CompletableFuture.failedFuture(new IOException("Authenticated session changed"));
+        }
+        return sendRequest(frame, cid);
+    }
+
+    private synchronized boolean sendFrameForSession(LocalSession expected, Frame frame) {
+        if (expected == null || activeSession() != expected) return false;
+        return connection.send(frame);
+    }
+
+    public synchronized CompletableFuture<Frame> sendRequest(Frame frame, long correlationId) {
         CompletableFuture<Frame> future = new CompletableFuture<>();
         if (connection == null || !connection.isOpen()) {
             future.completeExceptionally(new IOException("Not connected to server"));
@@ -727,8 +882,20 @@ public final class VibeClient implements AutoCloseable {
             }
         }, config.ackTimeoutMs(), TimeUnit.MILLISECONDS);
 
-        connection.send(frame);
+        if (!connection.send(frame)) {
+            pendingRequests.remove(correlationId, future);
+            future.completeExceptionally(new IOException("Transport rejected frame"));
+        }
         return future;
+    }
+
+    private void clearActiveDownloads(Throwable cause) {
+        for (CompletableFuture<Path> download : activeDownloads.values()) {
+            download.completeExceptionally(cause);
+        }
+        activeDownloads.clear();
+        downloadListeners.clear();
+        downloadBytesReceived.clear();
     }
 
     public long nextCorrelationId() {
@@ -753,10 +920,12 @@ public final class VibeClient implements AutoCloseable {
         }
     }
 
-    private void ensureAuthenticated() {
-        if (!isAuthenticated()) {
+    private LocalSession requireOnlineSession() {
+        LocalSession active = activeSession();
+        if (active == null) {
             throw new IllegalStateException("Client must be authenticated before performing this action");
         }
+        return active;
     }
 
     public boolean isConnected() {
@@ -764,19 +933,25 @@ public final class VibeClient implements AutoCloseable {
     }
 
     public boolean isAuthenticated() {
-        return authenticatedUserId != null && isConnected() && connectionState == ConnectionState.ESTABLISHED;
+        TransportConnection owner = connection;
+        return session != null && owner != null && owner == authenticatedConnection &&
+                owner.isOpen() && connectionState == ConnectionState.ESTABLISHED;
     }
 
     public String authenticatedUserId() {
-        return authenticatedUserId;
+        LocalSession active = session;
+        return active == null ? null : active.userId();
     }
 
     public String authenticatedUsername() {
-        return authenticatedUsername;
+        LocalSession active = session;
+        return active == null ? null : active.username();
     }
 
     public SqliteClientStorage storage() {
-        return storage;
+        LocalSession active = session;
+        if (active == null) throw new IllegalStateException("No verified local account");
+        return active.storage();
     }
 
     public VibeClientConfig config() {
@@ -792,21 +967,34 @@ public final class VibeClient implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        if (running.compareAndSet(true, false)) {
-            scheduler.shutdownNow();
-            outboxProcessor.close();
-            if (connection != null) {
-                connection.close();
-            }
-            transport.close();
+    public void close() {
+        TransportConnection owner;
+        List<SqliteClientStorage> stores;
+        synchronized (this) {
+            if (!running.compareAndSet(true, false)) return;
+            authGeneration++;
+            session = null;
+            authenticatedConnection = null;
+            authenticationInFlight = false;
+            clearActiveDownloads(new IOException("Client closed"));
+            owner = connection;
+            connection = null;
+            stores = new ArrayList<>(accountStores.values());
+            accountStores.clear();
+        }
+        // Do not hold the session monitor while stopping transport workers.
+        scheduler.shutdownNow();
+        outboxProcessor.close();
+        if (owner != null) owner.close();
+        transport.close();
+        for (SqliteClientStorage storage : stores) {
             try {
                 storage.close();
             } catch (SQLException e) {
                 log.warn("Error closing SQLite storage: {}", e.getMessage());
             }
-            failPendingRequests(new IOException("Client closed"));
-            log.info("VibeClient shut down cleanly");
         }
+        failPendingRequests(new IOException("Client closed"));
+        log.info("VibeClient shut down cleanly");
     }
 }

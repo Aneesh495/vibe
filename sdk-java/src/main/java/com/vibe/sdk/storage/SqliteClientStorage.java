@@ -45,6 +45,10 @@ public final class SqliteClientStorage implements AutoCloseable {
         log.info("Initialized SQLite client storage at {}", dbPath);
     }
 
+    public Path databasePath() {
+        return dbPath;
+    }
+
     private void initSchema() throws SQLException {
         try (Statement stmt = connection.createStatement()) {
             stmt.execute("""
