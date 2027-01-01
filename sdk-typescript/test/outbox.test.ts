@@ -703,3 +703,47 @@ test('a send arriving after an empty drain read is drained without reconnect', a
   assert.deepEqual(storage.getPendingOutbox(),[]);
   assert.equal(storage.getMessages(conversation).find(m=>m.messageId===id)?.status,MessageDeliveryStatus.COMMITTED);
 });
+
+test('storage retry preserves exact memory-only command and fresh shared records without network', async()=>{
+  const local=installStorage();
+  const a=harness('alice'), b=harness('alice');
+  a.transport.open=false; b.transport.open=false;
+  await a.sdk.login('alice','synthetic');
+  local.fail=true;
+  await a.sdk.sendMessage(conversation,'memory-only pending');
+  const original=a.sdk.storage.getPendingOutbox()[0];
+  assert.equal(a.sdk.storage.outboxDurable,false);
+  local.fail=false;
+  await b.sdk.login('alice','synthetic');
+  await b.sdk.sendMessage(conversation,'other context pending');
+  const other=b.sdk.storage.getPendingOutbox()[0];
+  const statuses:Array<[boolean,number]>=[];
+  a.sdk.on('outboxDurability',(durable,pending)=>statuses.push([durable,pending]));
+  assert.equal(await a.sdk.retryOutboxStorage(),true);
+  assert.deepEqual(statuses,[[true,2]]);
+  assert.equal(a.commands.length+b.commands.length,0);
+  const restored=harness('alice');restored.transport.open=false;
+  await restored.sdk.login('alice','synthetic');
+  const queue=restored.sdk.storage.getPendingOutbox();
+  assert.equal(queue.length,2);
+  assert.deepEqual(queue.find(x=>x.clientMessageId===original.clientMessageId),original);
+  assert.deepEqual(queue.find(x=>x.clientMessageId===other.clientMessageId),other);
+  assert.equal(restored.sdk.storage.getMessages(conversation).every(x=>x.status===MessageDeliveryStatus.PENDING_OUTBOX),true);
+});
+
+test('storage retry never replays an ambiguous remote head or reveals another account',async()=>{
+  installStorage();
+  const h=harness('alice');
+  await h.sdk.login('alice','synthetic');
+  h.setReply(async frame=>result(frame.header.correlationId,1,0n));
+  await h.sdk.sendMessage(conversation,'uncertain head');
+  const before=h.sdk.storage.getPendingOutbox();
+  assert.equal(h.commands.length,1);
+  assert.equal(await h.sdk.retryOutboxStorage(),true);
+  assert.equal(h.commands.length,1);
+  assert.deepEqual(h.sdk.storage.getPendingOutbox(),before);
+  const other=harness('bob');other.transport.open=false;
+  await other.sdk.login('bob','synthetic');
+  assert.equal(await other.sdk.retryOutboxStorage(),true);
+  assert.equal(other.sdk.storage.pendingOutboxCount,0);
+});
