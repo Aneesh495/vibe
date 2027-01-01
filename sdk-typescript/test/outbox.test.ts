@@ -4,7 +4,7 @@ import { VibeClient } from '../src/client/client.js';
 import { VibeClientStorage, decodeQueuedSend, type OutboxItem } from '../src/storage/storage.js';
 import { Frame } from '../src/protocol/frame.js';
 import { BufferUtil, encodeCommand, decodeMessageSentBody } from '../src/protocol/payloads.js';
-import { encodeSendMessageCommand } from '../src/protocol/commands.js';
+import { encodeSendMessageCommand, encodeAddReactionCommand } from '../src/protocol/commands.js';
 import { CommandType, ErrorCode, EventType, FrameType, MessageDeliveryStatus } from '../src/protocol/types.js';
 
 const conversation = '00000000-0000-4000-8000-000000000002';
@@ -1020,4 +1020,71 @@ test('event reply decoder accepts legacy absence and complete attachment metadat
   assert.equal(decodeMessageSentBody(attachment).replyToMessageId,replyTarget);
   assert.throws(() => decodeMessageSentBody(attachment.slice(0,-1)));
   assert.throws(() => decodeMessageSentBody(Uint8Array.from([...attachment,0])));
+});
+
+
+const reactionMessage = '00000000-0000-4000-8000-000000000003';
+const reactionEmoji = '👍';
+function reactionFrame(type: EventType, seq: bigint, user = 'bob',
+    msgId = reactionMessage, conv = conversation, malformed = false) {
+  const body = new ArrayBuffer(16 + BufferUtil.stringByteLength(reactionEmoji) + (malformed ? 1 : 0));
+  const view = new DataView(body);
+  BufferUtil.writeString(view, BufferUtil.writeUUID(view, 0, msgId), reactionEmoji);
+  const payload = new Uint8Array(body);
+  const outer = new DataView(new ArrayBuffer(16 + 8 + 16 + 2 +
+    BufferUtil.stringByteLength(user) + 8 + BufferUtil.bytesLength(payload)));
+  let at = BufferUtil.writeUUID(outer, 0, conv);
+  outer.setBigInt64(at, seq, false); at += 8;
+  at = BufferUtil.writeUUID(outer, at, 'dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+  outer.setUint16(at, type, false); at += 2;
+  at = BufferUtil.writeString(outer, at, user);
+  outer.setBigInt64(at, 1234n, false);
+  BufferUtil.writeBytes(outer, at + 8, payload);
+  return Frame.create(FrameType.CONVERSATION_EVENT, 0n, new Uint8Array(outer.buffer));
+}
+function reactionParent(storage: VibeClientStorage) {
+  storage.saveMessage({messageId: reactionMessage, conversationId: conversation, senderId: 'alice',
+    seqNumber: 10n, content: 'known parent', timestamp: 1, status: MessageDeliveryStatus.DELIVERED});
+}
+test('reaction command body matches independent Java message-then-conversation UUID layout', () => {
+  const bytes = encodeAddReactionCommand({
+    commandId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', timestamp: 9n,
+    callerUserId: 'alice', callerDeviceId: 'dev', clientMessageId: 'reaction-test',
+    conversationId: conversation, messageId: reactionMessage, emoji: reactionEmoji,
+  });
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  assert.equal(view.getUint16(0, false), CommandType.ADD_REACTION);
+  let at = 26;
+  for (const expected of ['alice', 'dev', 'reaction-test']) {
+    const decoded = BufferUtil.readString(view, at);
+    assert.equal(decoded.value, expected); at = decoded.nextOffset;
+  }
+  assert.equal(BufferUtil.readUUID(view, at).value, reactionMessage);
+  assert.equal(BufferUtil.readUUID(view, at + 16).value, conversation);
+  const emoji = BufferUtil.readString(view, at + 32);
+  assert.equal(emoji.value, reactionEmoji);
+  assert.equal(emoji.nextOffset, bytes.length);
+});
+
+test('live reaction events update scoped known parents and retain removal tombstones', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  reactionParent(h.sdk.storage);
+  const receive = (h.sdk as unknown as {handleIncomingFrame(f: Frame): void}).handleIncomingFrame;
+  const row = () => h.sdk.storage.getMessages(conversation)[0];
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 20n));
+  assert.deepEqual(row().reactions?.[reactionEmoji], ['bob']);
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 20n));
+  assert.deepEqual(row().reactions?.[reactionEmoji], ['bob']);
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 21n, 'alice'));
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_REMOVED, 22n, 'bob'));
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 20n));
+  assert.deepEqual(row().reactions?.[reactionEmoji], ['alice']);
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 100n, 'bob',
+    reactionMessage, conversation, true));
+  assert.deepEqual(row().reactions?.[reactionEmoji], ['alice']);
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 101n, 'bob', reactionMessage,
+    '00000000-0000-4000-8000-000000000004'));
+  assert.deepEqual(row().reactions?.[reactionEmoji], ['alice']);
 });
