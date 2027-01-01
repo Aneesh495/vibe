@@ -96,7 +96,7 @@ public final class OutboxProcessor implements AutoCloseable {
                         if (resp.type() == FrameType.COMMAND_RESULT) {
                             CommandResultPayload resPayload = CommandResultPayload.decode(resp.payload().duplicate());
                             if (item.commandType() == CommandType.SEND_MESSAGE) {
-                                storage.resolveQueuedMessage(item, resPayload.isSuccess());
+                                storage.resolveQueuedMessage(item, resPayload);
                             } else {
                                 storage.removeOutbox(item.clientMessageId());
                             }
