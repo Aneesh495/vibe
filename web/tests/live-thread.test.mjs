@@ -227,3 +227,53 @@ test('re-authenticate same account without reloading a tab-only queue',async()=>
     assert.equal(await page.getByText('preserve tab only through reconnect',{exact:true}).count(),1);
   }finally{await browser?.close();await server.close();}
 });
+
+test('a real outbox capacity rejection preserves exact composer text',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();
+    const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    assert.equal(await page.evaluate(()=>window.fixtureFillOutbox()),128);
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('  preserve rejected draft  ');
+    await composer.press('Enter');
+    await page.getByRole('alert',{name:'Message not queued'}).waitFor({timeout:3000});
+    assert.equal(await composer.inputValue(),'  preserve rejected draft  ');
+    assert.equal(await page.getByText('preserve rejected draft',{exact:true}).count(),0);
+    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),128);
+    await page.getByText('Second room',{exact:true}).click();
+    assert.equal(await composer.inputValue(),'');
+    await composer.fill('different room draft');
+    await page.getByText('Actual room',{exact:true}).click();
+    assert.equal(await composer.inputValue(),'  preserve rejected draft  ');
+    await page.getByText('Second room',{exact:true}).click();
+    assert.equal(await composer.inputValue(),'different room draft');
+  }finally{await browser?.close();await server.close();}
+});
+
+test('a queue-accepted send clears once even before its transport receipt',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();
+    const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('first submitted');await composer.press('Enter');
+    await page.getByText('first submitted',{exact:true}).waitFor();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend());
+    await page.getByRole('button',{name:'Send',exact:true}).waitFor();
+    assert.equal(await composer.inputValue(),'');
+    await composer.fill('next draft');
+    await page.evaluate(()=>window.fixtureFinishSend());
+    await page.getByRole('status',{name:'COMMITTED'}).waitFor();
+    assert.equal(await composer.inputValue(),'next draft');
+    assert.equal(await page.getByText('first submitted',{exact:true}).count(),1);
+  }finally{await browser?.close();await server.close();}
+});

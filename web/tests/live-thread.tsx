@@ -53,6 +53,15 @@ Object.assign(window, {
     signedIn.emit('stateChange','CLOSED');
   },
   fixtureQuota(fail:boolean){quotaFailure=fail;},
+  async fixtureFillOutbox(){
+    if(!signedIn)throw new Error('Fixture has not authenticated');
+    transportOpen=false;
+    Object.assign(signedIn,{authReady:false});
+    signedIn.emit('stateChange','CLOSED');
+    const room='00000000-0000-4000-8000-000000000002';
+    for(let i=0;i<128;i++)await signedIn.sendMessage(room,'queued '+i);
+    return signedIn.storage.pendingOutboxCount;
+  },
   fixtureReconnectRequiresPassword(){
     if(!signedIn)throw new Error('Fixture has not authenticated');
     transportOpen=true;
