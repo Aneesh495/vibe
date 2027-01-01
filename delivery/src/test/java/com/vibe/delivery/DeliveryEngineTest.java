@@ -246,9 +246,11 @@ class DeliveryEngineTest {
         stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(), System.currentTimeMillis(),
                 "u1", "d1", "c2", convId, ConversationType.GROUP, "Notes", List.of("u1")));
 
+        UUID parent = UUID.randomUUID();
         for (int i = 1; i <= 5; i++) {
             stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), System.currentTimeMillis(),
-                    "u1", "d1", "msg-" + i, UUID.randomUUID(), convId, "Note " + i, null));
+                    "u1", "d1", "msg-" + i, i == 1 ? parent : UUID.randomUUID(),
+                    convId, "Note " + i, null, i == 1 ? null : parent));
         }
 
         MockTransportConnection conn = new MockTransportConnection();
@@ -272,5 +274,11 @@ class DeliveryEngineTest {
         assertThat(f5).isNotNull();
         ConversationEventPayload p5 = ConversationEventPayload.decode(f5.payload().duplicate());
         assertThat(p5.seqNumber()).isEqualTo(5L);
+        for (ConversationEventPayload payload : List.of(p3, p4, p5)) {
+            var message = MessageSentEvent.decode(payload.eventId(), payload.conversationId(),
+                    payload.seqNumber(), payload.senderUserId(), payload.timestamp(),
+                    java.nio.ByteBuffer.wrap(payload.payload()));
+            assertThat(message.replyToMessageId()).isEqualTo(parent);
+        }
     }
 }
