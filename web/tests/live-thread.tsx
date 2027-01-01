@@ -21,10 +21,20 @@ VibeClient.prototype.login = async function () {
   signedIn = this;
   // Local authentication fixture; actual SDK send/outbox with a deferred result.
   Object.assign(this, {
-    authenticatedUserId: 'reader', authReady: true,
+    authenticatedUserId: 'reader', authReady: true, sessionUsername:'reader', sessionToken:'fixture-initial',
     activeStorage: new VibeClientStorage(prefix,'reader'),
     transport: { isOpen: () => transportOpen, send: () => true },
-    send(frame: Frame) { return new Promise<Frame>(resolve => { held={frame,resolve}; }); },
+    send(frame: Frame) {
+      if(frame.header.type===FrameType.AUTHENTICATE){
+        const user='reader', token='fixture-resumed';
+        const buf=new ArrayBuffer(1+BufferUtil.stringByteLength(user)+BufferUtil.stringByteLength(token)+8+2+2);
+        const v=new DataView(buf);let at=BufferUtil.writeString(v,1,user);
+        at=BufferUtil.writeString(v,at,token);v.setBigInt64(at,123n,false);
+        BufferUtil.writeString(v,at+10,'');
+        return Promise.resolve(Frame.create(FrameType.AUTH_RESULT,frame.header.correlationId,new Uint8Array(buf)));
+      }
+      return new Promise<Frame>(resolve=>{held={frame,resolve};});
+    },
   });
   for (const [conversationId, title] of [['one', 'Example room'], ['two', 'Second room'], ['00000000-0000-4000-8000-000000000002','Actual room']]) {
     this.storage.saveConversation({
@@ -43,6 +53,15 @@ Object.assign(window, {
     signedIn.emit('stateChange','CLOSED');
   },
   fixtureQuota(fail:boolean){quotaFailure=fail;},
+  fixtureReconnectRequiresPassword(){
+    if(!signedIn)throw new Error('Fixture has not authenticated');
+    transportOpen=true;
+    const generation=(signedIn as unknown as {authGeneration:number}).authGeneration;
+    Object.assign(signedIn,{authReady:false,sessionToken:null,handshakeGeneration:generation});
+    signedIn.emit('stateChange','OPEN');
+    signedIn.emit('authenticationRequired');
+  },
+  fixtureHasPendingSend(){return !!held;},
   fixtureReloadPending(){return new VibeClientStorage(prefix,'reader').getPendingOutbox().length;},
   fixtureFinishSend() {
     if (!held) throw new Error('No pending transport response');

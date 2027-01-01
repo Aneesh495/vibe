@@ -200,3 +200,30 @@ test('quota failure stays pending and retry persists original queue without tran
     assert.equal(await composer.inputValue(),'unsent draft');
   }finally{await browser?.close();await server.close();}
 });
+
+test('re-authenticate same account without reloading a tab-only queue',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();
+    const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html?durability=unsupported');
+    await page.evaluate(()=>window.fixtureOffline());
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('preserve tab only through reconnect');await composer.press('Enter');
+    await page.getByText('preserve tab only through reconnect',{exact:true}).waitFor();
+    await page.getByRole('status',{name:'PENDING_OUTBOX'}).waitFor();
+    await page.evaluate(()=>window.fixtureReconnectRequiresPassword());
+    await page.getByRole('form',{name:'Resume existing account'}).waitFor({timeout:3000});
+    await page.getByLabel('Sign in again as @reader to resume this queue.').fill('fixture-only');
+    await page.getByRole('button',{name:'Resume session'}).click();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend());
+    assert.equal(await page.getByRole('status',{name:'COMMITTED'}).count(),0);
+    await page.evaluate(()=>window.fixtureFinishSend());
+    await page.getByRole('status',{name:'COMMITTED'}).waitFor();
+    assert.equal(await page.getByRole('form',{name:'Resume existing account'}).count(),0);
+    assert.equal(await page.getByText('preserve tab only through reconnect',{exact:true}).count(),1);
+  }finally{await browser?.close();await server.close();}
+});

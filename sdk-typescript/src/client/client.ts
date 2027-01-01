@@ -38,6 +38,7 @@ export interface VibeClientConfig {
 export type VibeEventMap = {
   stateChange: (state: string) => void;
   authenticated: (userId: string, token: string) => void;
+  authenticationRequired: () => void;
   message: (event: ConversationEventPayload, content: string) => void;
   outboxQueued: (conversationId: string) => void;
   outboxSettled: (conversationId: string) => void;
@@ -56,6 +57,11 @@ export class VibeClient {
   public get storage(): VibeClientStorage { return this.activeStorage; }
   public get isTransportOpen(): boolean { return this.transport.isOpen(); }
   public get isSessionAuthenticated(): boolean { return this.authReady && this.authenticatedUserId !== null; }
+  public get canReauthenticate(): boolean {
+    return !this.authReady && !!this.authenticatedUserId && !!this.sessionUsername &&
+      this.transport.isOpen() && this.handshakeGeneration===this.authGeneration &&
+      this.resumeAttemptGeneration===null;
+  }
   private authGeneration = 0;
   private authReady = false;
   private drainingGeneration: number | null = null;
@@ -69,6 +75,9 @@ export class VibeClient {
 
   private authenticatedUserId: string | null = null;
   private sessionToken: string | null = null;
+  private sessionUsername: string | null = null;
+  private handshakeGeneration: number | null = null;
+  private resumeAttemptGeneration: number | null = null;
   private heartbeatTimer: any = null;
 
   constructor(config: VibeClientConfig) {
@@ -119,19 +128,23 @@ export class VibeClient {
   }
 
   private handleStateChange(state: 'CONNECTING' | 'OPEN' | 'CLOSING' | 'CLOSED'): void {
-    this.emit('stateChange', state);
-    this.emit('rawFrame', 'TX', 'STATE_CHANGED', '0', 0, `WebSocket transport state -> ${state}`);
-
-    if (state === 'OPEN') {
-      this.sendHandshake();
-    } else if (state === 'CLOSED') {
+    if (state === 'CLOSED') {
+      // A new socket cannot inherit remote authentication. Keep the known
+      // local account and exact outbox, but revoke permission to dispatch.
       this.authReady = false;
       this.authGeneration++;
+      this.handshakeGeneration=null;
+      this.resumeAttemptGeneration=null;
       this.failPendingRequests(new Error('WebSocket connection closed'));
     }
+    this.emit('stateChange', state);
+    this.emit('rawFrame', 'TX', 'STATE_CHANGED', '0', 0, `WebSocket transport state -> ${state}`);
+    if (state === 'OPEN') this.sendHandshake();
   }
 
   private sendHandshake(): void {
+    const generation=this.authGeneration;
+    this.handshakeGeneration=null;
     const cid = this.nextCorrelationId();
     const payload = encodeHandshake({
       clientVersionNumber: 1,
@@ -141,8 +154,67 @@ export class VibeClient {
     });
     const frame = Frame.create(FrameType.HANDSHAKE, cid, payload);
     this.send(frame, cid).then(ack => {
+      if (generation!==this.authGeneration || !this.transport.isOpen() ||
+          ack.header.type!==FrameType.HANDSHAKE_ACK || ack.header.correlationId!==cid) return;
+      this.handshakeGeneration=generation;
       this.emit('rawFrame', 'RX', 'HANDSHAKE_ACK', cid.toString(), ack.payload.length, 'Handshake accepted by server');
-    }).catch(e => console.warn('Handshake failed:', e));
+      if (!this.canReauthenticate) return;
+      if (this.sessionToken) void this.resumeSameAccount(this.sessionToken,true);
+      else this.emit('authenticationRequired');
+    }).catch(() => console.warn('Protocol handshake did not complete'));
+  }
+
+  /**
+   * Confirm the same known account on a new negotiated socket. Do not
+   * replace the active storage while a token or password is being checked.
+   * Only a same-owner AUTH_RESULT may release the original FIFO.
+   */
+  private async resumeSameAccount(credential:string,isToken:boolean):Promise<boolean> {
+    if(!this.canReauthenticate || !credential)return false;
+    const owner=this.authenticatedUserId!, username=this.sessionUsername!;
+    const storage=this.activeStorage, generation=this.authGeneration;
+    const current=()=>generation===this.authGeneration && storage===this.activeStorage &&
+      owner===this.authenticatedUserId && username===this.sessionUsername && this.transport.isOpen();
+    this.resumeAttemptGeneration=generation;
+    let accepted=false;
+    try{
+      const cid=this.nextCorrelationId();
+      const frame=Frame.create(FrameType.AUTHENTICATE,cid,encodeAuthenticate({
+        authMethod:isToken?0x02:0x01,username,credential,deviceId:this.config.deviceId,
+      }));
+      const response=await this.send(frame,cid);
+      if(!current())return false;
+      if(response.header.type!==FrameType.AUTH_RESULT || response.header.correlationId!==cid)return false;
+      const result=decodeAuthResult(response.payload);
+      if(result.status!==0 || result.userId!==owner){
+        // An explicitly rejected or foreign token is not reusable. The
+        // original queue remains available for a same-account password retry.
+        if(isToken)this.sessionToken=null;
+        return false;
+      }
+      await storage.refreshSharedOutbox();
+      if(!current())return false;
+      this.sessionToken=result.token||null;
+      this.authReady=true;
+      accepted=true;
+      this.emit('authenticated',owner,result.token);
+      if(!current())return false;
+      this.reportOutboxDurability(storage.outboxDurable);
+      if(!current())return false;
+      this.resubscribeConversations();
+      void this.drainOutbox();
+      return true;
+    }catch{
+      return false;
+    }finally{
+      if(this.resumeAttemptGeneration===generation)this.resumeAttemptGeneration=null;
+      if(!accepted && current()) this.emit('authenticationRequired');
+    }
+  }
+
+  /** Password is transient, never saved. Its result must prove the existing owner. */
+  public reauthenticate(password:string):Promise<boolean>{
+    return this.resumeSameAccount(password,false);
   }
 
   private sendHeartbeat(): void {
@@ -204,6 +276,8 @@ export class VibeClient {
     this.authReady = false;
     this.authenticatedUserId = null;
     this.sessionToken = null;
+    this.sessionUsername = null;
+    this.resumeAttemptGeneration=null;
     this.activeStorage = new VibeClientStorage();
     this.failPendingRequests(new Error('Authentication scope changed'));
     const cid = this.nextCorrelationId();
@@ -230,6 +304,7 @@ export class VibeClient {
         if (generation !== this.authGeneration) throw new Error('Authentication scope changed');
         this.authenticatedUserId = result.userId;
         this.sessionToken = result.token;
+        this.sessionUsername = username;
         this.activeStorage = storage;
         this.authReady = true;
         this.emit('authenticated', result.userId, result.token);
