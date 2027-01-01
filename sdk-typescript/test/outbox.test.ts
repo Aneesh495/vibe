@@ -12,12 +12,16 @@ const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 class MemoryStorage {
   entries = new Map<string, string>();
   fail = false;
+  failRemoval = false;
   getItem(key: string) { return this.entries.get(key) ?? null; }
   setItem(key: string, value: string) {
     if (this.fail) throw new Error('synthetic quota');
     this.entries.set(key, value);
   }
-  removeItem(key: string) { this.entries.delete(key); }
+  removeItem(key: string) {
+    if (this.failRemoval) throw new Error('synthetic removal quota');
+    this.entries.delete(key);
+  }
 }
 function installStorage() {
   const storage = new MemoryStorage();
@@ -478,4 +482,71 @@ test('terminal domain rejection notifies only current account after exact local 
   await h.sdk.login('alice', 'synthetic');
   await tick();
   assert.deepEqual(events, [[conversation,MessageDeliveryStatus.FAILED,0]]);
+});
+
+test('failed durable receipt removal retains the original ordered outbox and pauses draining', async () => {
+  const local = installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  h.transport.open = false;
+  const a = await h.sdk.sendMessage(conversation, 'first persistent command');
+  const b = await h.sdk.sendMessage(conversation, 'second persistent command');
+  const queued = h.sdk.storage.getPendingOutbox();
+  const events: string[] = [];
+  h.sdk.on('outboxSettled', scope => { events.push(scope); });
+  h.transport.open = true;
+  h.setReply(async f => {
+    local.fail = true; // only after the first actual command reached transport
+    local.failRemoval = true;
+    return success(f, 51n);
+  });
+  await h.sdk.login('alice', 'synthetic');
+  await tick();
+  assert.equal(h.commands.length, 1);
+  assert.deepEqual(h.sdk.storage.getPendingOutbox().map(x=>x.payload), queued.map(x=>x.payload));
+  assert.deepEqual(events, []);
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===a)?.status,
+    MessageDeliveryStatus.PENDING_OUTBOX);
+  const retained = harness('alice');
+  retained.transport.open=false;
+  await retained.sdk.login('alice','synthetic');
+  assert.deepEqual(retained.sdk.storage.getPendingOutbox().map(x=>x.payload), queued.map(x=>x.payload));
+
+  local.fail=false;local.failRemoval=false;
+  h.setReply(async f => success(f, commandMessage(f).messageId===a?51n:52n));
+  await h.sdk.login('alice','synthetic');
+  await tick();
+  assert.deepEqual(h.commands.map(f=>f.payload), [queued[0].payload,queued[0].payload,queued[1].payload]);
+  assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
+  assert.deepEqual(events,[conversation,conversation]);
+  const messages=h.sdk.storage.getMessages(conversation);
+  assert.equal(messages.find(m=>m.messageId===a)?.seqNumber,51n);
+  assert.equal(messages.find(m=>m.messageId===b)?.seqNumber,52n);
+});
+
+test('final persistent delete failure is retried and a never-persisted memory-only send can settle', async () => {
+  const local = installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice','synthetic');
+  h.transport.open=false;
+  const pending = await h.sdk.sendMessage(conversation,'last queued');
+  h.transport.open=true;
+  h.setReply(async f => { local.failRemoval=true; return success(f,9n); });
+  await h.sdk.login('alice','synthetic');
+  await tick();
+  assert.equal(h.sdk.storage.getPendingOutbox().length,1);
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===pending)?.status,
+    MessageDeliveryStatus.PENDING_OUTBOX);
+  local.failRemoval=false;
+  h.setReply(async f=>success(f,9n));
+  await h.sdk.login('alice','synthetic');
+  await tick();
+  assert.equal(h.sdk.storage.getPendingOutbox().length,0);
+
+  const memoryOnly=harness('bob','ws://localhost:9000/ws?tenant=memory');
+  await memoryOnly.sdk.login('bob','synthetic');
+  const id=await memoryOnly.sdk.sendMessage(conversation,'memory-only');
+  assert.deepEqual(memoryOnly.sdk.storage.getPendingOutbox(),[]);
+  assert.equal(memoryOnly.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,
+    MessageDeliveryStatus.COMMITTED);
 });
