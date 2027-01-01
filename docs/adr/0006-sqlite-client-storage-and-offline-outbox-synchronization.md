@@ -212,3 +212,23 @@ new accepted message remains local, followed by exact-byte head replay and
 then tail delivery after reauthentication. These properties apply to a
 single SDK instance and account/device store. They are not a cross-process
 lease, distributed FIFO guarantee, or general exactly-once claim.
+
+### Browser delivery after uncertain settlement
+
+The TypeScript SDK has its own ordered outbox and one active drain per
+authentication generation. If the head returns an ambiguous or malformed
+result, the transport rejects, or a previously durable command cannot be
+removed from storage, the generation is blocked. Further submissions still
+enqueue locally but cannot retry the head or publish their own command.
+Only new authenticated state permits the exact head to be reconciled before
+the later entries. The blocking marker belongs to the original generation
+and storage instance; a late response cannot disable a different account.
+Normal success and terminal rejection consume the head and continue the
+drain. Browser storage can fail independently; memory-only acceptance does
+not imply reload durability.
+
+The native TypeScript regression exercises transport rejection, malformed
+receipts and failed durable removal. It compares command bytes, reloads the
+persistent queue, reauthenticates and checks both committed sequence numbers.
+This uses a controlled transport and storage fixture, not a cross-tab lease
+or a guarantee about every server crash or browser storage implementation.

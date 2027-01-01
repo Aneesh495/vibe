@@ -607,6 +607,7 @@ test('an uncertain browser head blocks new sends until a fresh authenticated gen
     assert.deepEqual(h.sdk.storage.getMessages(conversation).map(x => [x.messageId, x.seqNumber]),
       [[first, 71n], [second, 72n]]);
     // Draining is not disabled forever: an ordinary third message succeeds.
+    h.setReply(async frame => success(frame, 73n));
     const third = await h.sdk.sendMessage(conversation, 'fresh command');
     assert.equal(h.commands.length, 4);
     assert.equal(commandMessage(h.commands[3]).messageId, third);
