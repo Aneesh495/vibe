@@ -221,6 +221,8 @@ All string fields are encoded with a 2-byte unsigned length prefix followed by U
 [payloadLength: uint32][payload: binary]
 ```
 
+For `SEND_MESSAGE`, a successful result is a positive assigned sequence, error code zero, and a payload containing the exact UTF-8 textual message UUID from the queued command (not an event UUID). The browser client checks these fields and the correlation ID before consuming the outbox record. A previously received event with a different authoritative sequence is a contradiction, not permission to clear the queue. A canonical status-1, sequence-`-1` business rejection is terminal; a timeout, overload, unknown or malformed result retains the immutable send bytes for later reconciliation. Delivered/read records are not downgraded by a command receipt. Browser local-storage persistence is best-effort and is not equivalent to Java's SQLite transaction.
+
 ### 6.7 `SUBSCRIBE` (`0x08`)
 ```
 [conversationId: uuid (16 bytes)]

@@ -23,7 +23,7 @@ import {
   encodeSendMessageCommand,
   encodeAddReactionCommand,
 } from '../protocol/commands.js';
-import { ClientErrorCode, CommandType, ConversationType, EventType, FrameType, MessageDeliveryStatus } from '../protocol/types.js';
+import { ClientErrorCode, CommandType, ConversationType, ErrorCode, EventType, FrameType, MessageDeliveryStatus } from '../protocol/types.js';
 import { VibeClientStorage, decodeQueuedSend } from '../storage/storage.js';
 import { VibeWebSocketTransport } from '../transport/websocket.js';
 
@@ -458,20 +458,40 @@ export class VibeClient {
         if (response.header.type !== FrameType.COMMAND_RESULT ||
             response.header.correlationId !== cid) return;
         const ack = decodeCommandResult(response.payload);
-        if (ack.status !== 0 || ack.errorCode !== 0 ||
-            response.payload.length !== 23 + ack.payload.length) return;
-        // Only a positively decoded result for this exact account/generation
-        // acknowledges the command. On any other response retain it for retry.
+        if (response.payload.length !== 23 + ack.payload.length) return;
+        const accepted = ack.status === 0 && ack.errorCode === 0;
+        // Only canonical, definitive business rejections may consume a
+        // correlated command. Timeout, overload, unknown and malformed
+        // results leave the exact original payload available for reconciliation.
+        const rejected = ack.status === 1 && ack.assignedSeq === -1n &&
+          ack.errorCode >= ErrorCode.DOMAIN_USER_NOT_FOUND &&
+          ack.errorCode <= ErrorCode.DOMAIN_INVALID_INPUT;
+        if (!accepted && !rejected) return;
+        if (accepted) {
+          const identity = new TextEncoder().encode(message.messageId);
+          if (ack.assignedSeq <= 0n || ack.payload.length !== identity.length ||
+              !identity.every((byte, index) => ack.payload[index] === byte)) return;
+        }
+        const existing = storage.getMessages(message.conversationId)
+          .find(row => row.messageId === message.messageId);
+        if (existing && (existing.senderId !== message.callerUserId ||
+            existing.content !== message.content ||
+            (accepted && existing.seqNumber !== 0n && existing.seqNumber !== ack.assignedSeq))) return;
+        // After a matching receipt, never downgrade a more authoritative
+        // delivery/read or committed record because a later rejection arrived.
+        if (!existing || existing.status === MessageDeliveryStatus.PENDING_OUTBOX ||
+            (accepted && existing.status === MessageDeliveryStatus.FAILED)) {
+          storage.saveMessage({
+            messageId: message.messageId,
+            conversationId: message.conversationId,
+            senderId: message.callerUserId,
+            seqNumber: accepted ? ack.assignedSeq : 0n,
+            content: message.content,
+            timestamp: item.createdAt,
+            status: accepted ? MessageDeliveryStatus.COMMITTED : MessageDeliveryStatus.FAILED,
+          });
+        }
         const durable = storage.removeOutbox(item.clientMessageId);
-        storage.saveMessage({
-          messageId: message.messageId,
-          conversationId: message.conversationId,
-          senderId: message.callerUserId,
-          seqNumber: ack.assignedSeq,
-          content: message.content,
-          timestamp: item.createdAt,
-          status: MessageDeliveryStatus.COMMITTED,
-        });
         this.reportOutboxDurability(durable);
       }
     } catch {
