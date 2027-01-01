@@ -49,7 +49,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     loadMessages();
     setStagedReply(null);
     setStagedAttachment(null);
@@ -58,11 +58,14 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }, 50);
   }, [client, conversation?.conversationId, currentUserId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const conversationId = conversation?.conversationId;
     if (!conversationId) return;
-    const refresh = (scope: string) => {
-      if (scope === conversationId) setMessages([...client.storage.getMessages(conversationId)]);
+    const expectedScope = scope.current;
+    const refresh = (eventConversationId: string) => {
+      if (eventConversationId === conversationId && scope.current === expectedScope) {
+        setMessages([...client.storage.getMessages(conversationId)]);
+      }
     };
     const offMessage = client.on('message', event => refresh(event.conversationId));
     const offQueued = client.on('outboxQueued', refresh);
