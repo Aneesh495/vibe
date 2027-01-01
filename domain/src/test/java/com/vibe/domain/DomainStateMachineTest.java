@@ -328,6 +328,89 @@ class DomainStateMachineTest {
         assertThat(stateMachine.apply(replyCommand("next", UUID.randomUUID(), conv, null)).assignedSeq()).isEqualTo(4);
     }
 
+    @Test
+    void exactMessageContentCollisionCannotReplayCommittedIdentity() throws Exception {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        createReplyGroup(conv);
+        var original = new SendMessageCommand(UUID.randomUUID(), 11L, "user-reply", "device",
+                "collision", message, conv, "Aa", null);
+        var collision = new SendMessageCommand(UUID.randomUUID(), 12L, "user-reply", "device",
+                "collision", UUID.randomUUID(), conv, "BB", null);
+        assertThat(original.contentHash()).isEqualTo(collision.contentHash());
+        assertThat(stateMachine.apply(original).assignedSeq()).isEqualTo(1);
+        assertThat(stateMachine.apply(collision).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        var exact = new SendMessageCommand(UUID.randomUUID(), 99L, "user-reply", "device",
+                "collision", UUID.randomUUID(), conv, "Aa", null);
+        assertThat(stateMachine.apply(exact).assignedSeq()).isEqualTo(1);
+        assertThat(stateMachine.apply(new EditMessageCommand(UUID.randomUUID(), 20L, "user-reply", "device",
+                "edit", message, conv, "edited content")).assignedSeq()).isEqualTo(2);
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(
+                com.vibe.domain.state.SnapshotCodec.serialize(stateMachine)));
+        assertThat(restored.apply(exact).assignedSeq()).isEqualTo(1);
+        assertThat(restored.apply(collision).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(restored.getMessages(conv, 1, 10).get(0).content()).isEqualTo("edited content");
+        assertThat(restored.getConversation(conv).currentSeq()).isEqualTo(2);
+    }
+
+    @Test
+    void reactionVerbsCannotShareAnIdempotencyKey() {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        createReplyGroup(conv);
+        stateMachine.apply(replyCommand("parent", message, conv, null));
+        var add = new AddReactionCommand(UUID.randomUUID(), 12L, "user-reply", "device",
+                "same-key", message, conv, "👍");
+        var remove = new RemoveReactionCommand(UUID.randomUUID(), 13L, "user-reply", "device",
+                "same-key", message, conv, "👍");
+        assertThat(add.contentHash()).isEqualTo(remove.contentHash());
+        assertThat(stateMachine.apply(add).assignedSeq()).isEqualTo(2);
+        assertThat(stateMachine.apply(remove).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(stateMachine.getMessages(conv, 1, 10).get(0).reactions().get("👍"))
+                .containsExactly("user-reply");
+        assertThat(stateMachine.getConversation(conv).currentSeq()).isEqualTo(2);
+        assertThat(stateMachine.apply(new RemoveReactionCommand(UUID.randomUUID(), 14L, "user-reply", "device",
+                "new-key", message, conv, "👍")).assignedSeq()).isEqualTo(3);
+    }
+
+    @Test
+    void attachmentMetadataIsPartOfCommittedMessageIdentity() {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID(), attachment = UUID.randomUUID();
+        createReplyGroup(conv);
+        var first = new com.vibe.domain.entity.AttachmentInfo(attachment, "a.txt", "text/plain", 12, 17, true);
+        var changed = new com.vibe.domain.entity.AttachmentInfo(attachment, "a.txt", "text/plain", 13, 17, true);
+        var original = new SendMessageCommand(UUID.randomUUID(), 11L, "user-reply", "device",
+                "attachment", message, conv, "file", first);
+        var conflict = new SendMessageCommand(UUID.randomUUID(), 12L, "user-reply", "device",
+                "attachment", UUID.randomUUID(), conv, "file", changed);
+        assertThat(original.contentHash()).isEqualTo(conflict.contentHash());
+        assertThat(stateMachine.apply(original).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(conflict).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(stateMachine.getMessages(conv, 1, 10).get(0).attachment()).isEqualTo(first);
+    }
+
+    @Test
+    void historicalSnapshotWithoutSemanticReceiptFailsClosed() throws Exception {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        createReplyGroup(conv);
+        var original = replyCommand("legacy", message, conv, null);
+        assertThat(stateMachine.apply(original).assignedSeq()).isEqualTo(1);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var tree = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(stateMachine));
+        for (var record : tree.get("idempotencyRecords")) {
+            ((com.fasterxml.jackson.databind.node.ObjectNode) record).remove("semanticFingerprint");
+        }
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(tree)));
+        assertThat(restored.apply(original).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(restored.getConversation(conv).currentSeq()).isEqualTo(1);
+        assertThat(restored.getMessages(conv, 1, 10)).hasSize(1);
+        assertThat(restored.apply(replyCommand("new", UUID.randomUUID(), conv, null)).assignedSeq()).isEqualTo(2);
+    }
+
     private void createReplyGroup(UUID conv) {
         assertThat(stateMachine.apply(new CreateConversationCommand(
                 UUID.randomUUID(), 10L, "user-reply", "device", "create-" + conv,

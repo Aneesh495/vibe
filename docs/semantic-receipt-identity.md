@@ -1,0 +1,9 @@
+# Durable semantic receipt identity
+
+The historical idempotency tracker uses the caller/device/client-key tuple and a 32-bit content hash. That hash alone is not proof of equality: distinct message texts can have the same Java hash, attachment metadata was omitted, and add/remove reaction hashes had no operation discriminator.
+
+For newly committed SEND_MESSAGE, ADD_REACTION and REMOVE_REACTION operations, store a versioned SHA-256 digest of their canonical protocol body. The operation's two-byte discriminator and full payload are included; exclude the transport command UUID and timestamp. For sends, normalize the caller's proposed message UUID to zero before encoding so a legitimate retry that regenerates that UUID still returns the original authoritative committed identity. Preserve exact original text, attachment metadata and reply target even when the committed message is later edited. Digest comparison is in addition to the historical tracker and existing send-receipt identity checks.
+
+The snapshot record accepts a missing digest for older snapshots. Such legacy message/reaction retries cannot establish the original semantic payload or verb from mutable message state or an OK receipt; refuse them as an idempotency conflict without mutating state or consuming a sequence. This deliberately fails closed for ambiguous pre-upgrade receipts. New receipts survive snapshot restoration and preserve successful exact retries even after edits. Other command types retain the existing tracker for now.
+
+Native tests exercise a Java content-hash collision, attachment metadata collision, same-key cross-verb reactions, regenerated UUID retries, edited message and snapshot restoration, and historical snapshot deserialization with missing digests. The implementation uses a collision-resistant digest, not a claim of mathematical collision-free encoding for arbitrary invalid inputs.

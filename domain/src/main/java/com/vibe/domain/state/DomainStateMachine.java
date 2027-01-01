@@ -10,7 +10,10 @@ import com.vibe.protocol.ErrorCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -66,9 +69,24 @@ public final class DomainStateMachine {
         IdempotencyKey key = new IdempotencyKey(
                 command.callerUserId(), command.callerDeviceId(), command.clientMessageId()
         );
+        final String semanticFingerprint;
+        try {
+            semanticFingerprint = key.isIdempotencyEnabled() ? semanticFingerprint(command) : null;
+        } catch (IllegalArgumentException ex) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT,
+                    "Command cannot be encoded for semantic identity");
+        }
         IdempotencyTracker.CheckResult check = idempotencyTracker.check(key, command.contentHash());
         if (check.status() == IdempotencyTracker.Status.IDEMPOTENT_REPLAY) {
             IdempotencyRecord rec = check.record();
+            // A 32-bit historical hash is only a lookup hint. For selected
+            // message and reaction commands require the durable semantic
+            // digest. Old selected records with no proof fail closed.
+            if ((semanticFingerprint != null || rec.semanticFingerprint() != null) &&
+                    !Objects.equals(semanticFingerprint, rec.semanticFingerprint())) {
+                return CommandExecutionResult.failure(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT,
+                        "Command retry does not match a verified semantic receipt");
+            }
             // The historical content hash does not include the reply target.
             // Recover the original committed UUID from the durable receipt.
             // A retried caller may regenerate its proposed UUID: the server
@@ -112,12 +130,44 @@ public final class DomainStateMachine {
                     result.event() != null ? result.event().eventId() : UUID.randomUUID(),
                     command.contentHash(),
                     result.payload(),
-                    System.currentTimeMillis()
+                    System.currentTimeMillis(),
+                    semanticFingerprint
             );
             idempotencyTracker.record(record);
         }
 
         return result;
+    }
+
+    /**
+     * Versioned digest of the canonical protocol body for selected durable
+     * message/reaction operations. The random command UUID and timestamp
+     * are not part of a business retry. SEND_MESSAGE may regenerate a
+     * proposed message UUID; the committed UUID remains receipt authority.
+     */
+    private static String semanticFingerprint(DomainCommand command) {
+        DomainCommand normalized = command;
+        if (command instanceof SendMessageCommand send) {
+            UUID unused = new UUID(0L, 0L);
+            normalized = new SendMessageCommand(unused, 0L, send.callerUserId(),
+                    send.callerDeviceId(), send.clientMessageId(), unused,
+                    send.conversationId(), send.content(), send.attachment(), send.replyToMessageId());
+        } else if (!(command instanceof AddReactionCommand) && !(command instanceof RemoveReactionCommand)) {
+            return null;
+        }
+        ByteBuffer bytes = normalized.encode().duplicate();
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            // Preserve the two-byte operation discriminator, skip the
+            // command UUID and timestamp, then include every payload byte.
+            digest.update(bytes.get(0));
+            digest.update(bytes.get(1));
+            bytes.position(2 + 16 + 8);
+            digest.update(bytes);
+            return "v1:" + HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
     }
 
     private CommandExecutionResult dispatch(DomainCommand command) {
