@@ -478,6 +478,13 @@ export class VibeClient {
         if (existing && (existing.senderId !== message.callerUserId ||
             existing.content !== message.content ||
             (accepted && existing.seqNumber !== 0n && existing.seqNumber !== ack.assignedSeq))) return;
+        const settlement = storage.settleOutbox(item.clientMessageId);
+        if (!settlement.removed) {
+          // The durable image still retains this exact command. Keep the
+          // optimistic row and pause; reconcile the same receipt on retry.
+          this.reportOutboxDurability(false);
+          return;
+        }
         // After a matching receipt, never downgrade a more authoritative
         // delivery/read or committed record because a later rejection arrived.
         if (!existing || existing.status === MessageDeliveryStatus.PENDING_OUTBOX ||
@@ -492,8 +499,7 @@ export class VibeClient {
             status: accepted ? MessageDeliveryStatus.COMMITTED : MessageDeliveryStatus.FAILED,
           });
         }
-        const durable = storage.removeOutbox(item.clientMessageId);
-        this.reportOutboxDurability(durable);
+        this.reportOutboxDurability(settlement.durable);
         if (current()) this.emit('outboxSettled', message.conversationId);
       }
     } catch {
