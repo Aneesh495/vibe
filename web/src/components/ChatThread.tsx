@@ -56,12 +56,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   useEffect(() => {
     const conversationId = conversation?.conversationId;
     if (!conversationId) return;
-    return client.on('message', event => {
-      if (event.conversationId === conversationId) {
-        setMessages([...client.storage.getMessages(conversationId)]);
-      }
-    });
-  }, [client, conversation?.conversationId]);
+    const refresh = (scope: string) => {
+      if (scope === conversationId) setMessages([...client.storage.getMessages(conversationId)]);
+    };
+    const offMessage = client.on('message', event => refresh(event.conversationId));
+    const offReceipt = client.on('outboxSettled', refresh);
+    return () => { offMessage(); offReceipt(); };
+  }, [client, conversation?.conversationId, currentUserId]);
 
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -183,6 +184,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           const statusIcon = msg.status === MessageDeliveryStatus.COMMITTED ? '✓'
             : msg.status === MessageDeliveryStatus.DELIVERED ? '✓✓'
             : msg.status === MessageDeliveryStatus.READ ? '✓✓'
+            : msg.status === MessageDeliveryStatus.FAILED ? '!'
             : '⏳';
 
           return (
@@ -255,7 +257,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 </span>
                 {isSelf && (
-                  <span style={{ fontSize: 10, color: msg.status === MessageDeliveryStatus.READ ? 'var(--status-info)' : 'var(--text-muted)' }}>
+                  <span role="status" aria-label={msg.status} title={msg.status.replace(/_/g, ' ').toLowerCase()} style={{ fontSize: 10, color: msg.status === MessageDeliveryStatus.READ ? 'var(--status-info)' : 'var(--text-muted)' }}>
                     {statusIcon}
                   </span>
                 )}

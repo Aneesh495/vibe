@@ -39,6 +39,7 @@ export type VibeEventMap = {
   stateChange: (state: string) => void;
   authenticated: (userId: string, token: string) => void;
   message: (event: ConversationEventPayload, content: string) => void;
+  outboxSettled: (conversationId: string) => void;
   reaction: (convId: string, msgId: string, emoji: string, userId: string) => void;
   typing: (convId: string, userId: string, typing: boolean) => void;
   error: (code: number, message: string) => void;
@@ -493,6 +494,7 @@ export class VibeClient {
         }
         const durable = storage.removeOutbox(item.clientMessageId);
         this.reportOutboxDurability(durable);
+        if (current()) this.emit('outboxSettled', message.conversationId);
       }
     } catch {
       // Transport loss, malformed response and failed acknowledgement leave the queue intact.
