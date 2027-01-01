@@ -73,9 +73,14 @@ public final class VibeClient implements AutoCloseable {
     private volatile int reconnectAttempts = 0;
 
     public VibeClient(VibeClientConfig config) throws SQLException, IOException {
+        this(config, () -> {});
+    }
+
+    // Package-local lifecycle seam used to coordinate deterministic drain-exit tests.
+    VibeClient(VibeClientConfig config, Runnable beforeDrainRelease) throws SQLException, IOException {
         this.config = config;
         this.transport = new NioClientTransport(config.sslContext(), Executors.newVirtualThreadPerTaskExecutor());
-        this.outboxProcessor = new OutboxProcessor(this);
+        this.outboxProcessor = new OutboxProcessor(this, beforeDrainRelease);
     }
 
     private static void hashField(MessageDigest digest, String field) {
