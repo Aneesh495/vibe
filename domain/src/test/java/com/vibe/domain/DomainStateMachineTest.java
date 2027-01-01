@@ -162,6 +162,56 @@ class DomainStateMachineTest {
                 .isEqualTo(message.assignedSeq());
     }
 
+
+    @Test
+    void replyTargetsMustBelongToConversationAndRemainImmutableAcrossReplay() {
+        registerTestUser("reply-user", "user-reply");
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        for (UUID conv : List.of(first, second)) {
+            assertThat(stateMachine.apply(new CreateConversationCommand(
+                    UUID.randomUUID(), 10L, "user-reply", "device", "group-" + conv,
+                    conv, ConversationType.GROUP, "Reply group", List.of("user-reply"))).isSuccess()).isTrue();
+        }
+        UUID parent = UUID.randomUUID(), sibling = UUID.randomUUID(), foreign = UUID.randomUUID();
+        for (SendMessageCommand message : List.of(
+                replyCommand("parent", parent, first, null),
+                replyCommand("sibling", sibling, first, null),
+                replyCommand("foreign", foreign, second, null))) {
+            assertThat(stateMachine.apply(message).isSuccess()).isTrue();
+        }
+
+        var absent = stateMachine.apply(replyCommand("absent", UUID.randomUUID(), first, UUID.randomUUID()));
+        assertThat(absent.errorCode()).isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND);
+        var cross = stateMachine.apply(replyCommand("cross", UUID.randomUUID(), first, foreign));
+        assertThat(cross.errorCode()).isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND);
+        assertThat(stateMachine.getMessages(first, 1, 20)).hasSize(2);
+
+        UUID replyId = UUID.randomUUID();
+        SendMessageCommand valid = replyCommand("valid", replyId, first, parent);
+        assertThat(stateMachine.apply(valid).assignedSeq()).isEqualTo(3);
+        assertThat(stateMachine.apply(valid).assignedSeq()).isEqualTo(3);
+        assertThat(stateMachine.getMessages(first, 1, 20).get(2).replyToMessageId()).isEqualTo(parent);
+
+        var changed = stateMachine.apply(replyCommand("valid", replyId, first, sibling));
+        assertThat(changed.errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        var reused = stateMachine.apply(replyCommand("new-key", replyId, second, foreign));
+        assertThat(reused.errorCode()).isEqualTo(ErrorCode.DOMAIN_INVALID_INPUT);
+        assertThat(stateMachine.getMessages(second, 1, 20)).hasSize(1);
+
+        var restored = new DomainStateMachine();
+        restored.restoreFromSnapshot(stateMachine.createSnapshot());
+        assertThat(restored.apply(valid).assignedSeq()).isEqualTo(3);
+        assertThat(restored.apply(replyCommand("valid", replyId, first, null)).errorCode())
+                .isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(restored.getMessages(first, 1, 20)).hasSize(3);
+    }
+
+    private SendMessageCommand replyCommand(String key, UUID id, UUID conversation, UUID target) {
+        return new SendMessageCommand(UUID.randomUUID(), 11L, "user-reply", "device", key,
+                id, conversation, "Reply fixture", null, target);
+    }
+
     private void registerTestUser(String username, String userId) {
         stateMachine.apply(new RegisterUserCommand(
                 UUID.randomUUID(), System.currentTimeMillis(), userId, "dev", "reg-" + userId,
