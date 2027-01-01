@@ -1,4 +1,4 @@
-.PHONY: all bootstrap dev demo test benchmark acceptance verify loc clean help
+.PHONY: all bootstrap dev demo test benchmark acceptance verify loc clean help package-java
 
 # Default target
 all: verify
@@ -9,11 +9,12 @@ help:
 	@echo "Available targets:"
 	@echo "  bootstrap   - Verify toolchains (Java 21+, Node 20+), install deps, compile all modules"
 	@echo "  dev         - Launch local single-node Vibe server (port 9000, inspector 9001)"
-	@echo "  demo        - Launch 3-node Ratis cluster, import baseline data, and start desktop client"
+	@echo "  demo        - Launch desktop client (start a server separately)"
 	@echo "  test        - Run full test suite across all subprojects"
 	@echo "  benchmark   - Execute JMH benchmarks and VibeLoadClient, generating evidence logs"
 	@echo "  acceptance  - Execute acceptance test campaign (fuzzing, crash recovery, consensus)"
-	@echo "  verify      - Run diff check, loc census, full test suite, and acceptance suite"
+	@echo "  verify      - Run test and acceptance suites plus installed package checks"
+	@echo "  package-java - Build and verify server and desktop distribution archives"
 	@echo "  loc         - Execute substantive non-test source line census"
 	@echo "  clean       - Clean build outputs and temporary run directories"
 
@@ -34,7 +35,7 @@ dev:
 	@./gradlew :server:run --args="--tcp-port=9000 --ws-port=9001 --storage-dir=./run/server-data"
 
 demo:
-	@echo "=== Starting Vibe 3-Node Ratis Consensus Demo ==="
+	@echo "=== Starting Vibe Desktop Client (server must be running separately) ==="
 	@./gradlew :desktop:run
 
 test:
@@ -61,6 +62,10 @@ loc:
 	@chmod +x tools/loc-census.sh
 	@./tools/loc-census.sh
 
+package-java:
+	@./gradlew :server:distTar :desktop:distTar
+	@python3 tools/verify-java-distributions.py
+
 verify:
 	@echo "=== Verifying Git Diff Integrity ==="
 	@git diff --check
@@ -70,6 +75,7 @@ verify:
 	@$(MAKE) test
 	@echo "=== Running Acceptance Campaign ==="
 	@$(MAKE) acceptance
+	@$(MAKE) package-java
 	@echo "=== Verification Succeeded ==="
 
 clean:
