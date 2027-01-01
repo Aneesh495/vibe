@@ -747,3 +747,99 @@ test('storage retry never replays an ambiguous remote head or reveals another ac
   assert.equal(await other.sdk.retryOutboxStorage(),true);
   assert.equal(other.sdk.storage.pendingOutboxCount,0);
 });
+
+function reconnectHarness(user='alice'){
+  const h=harness(user);
+  const underlying=h.sdk.send.bind(h.sdk);
+  const authMethods:number[]=[];
+  const frameOrder:FrameType[]=[];
+  let tokenGate:((frame:Frame)=>Promise<Frame>)|undefined;
+  Object.assign(h.sdk,{
+    send(frame:Frame,cid:bigint){
+      frameOrder.push(frame.header.type);
+      if(frame.header.type===FrameType.HANDSHAKE)
+        return Promise.resolve(Frame.create(FrameType.HANDSHAKE_ACK,cid,new Uint8Array()));
+      if(frame.header.type===FrameType.AUTHENTICATE){
+        const method=frame.payload[0];
+        authMethods.push(method);
+        if(method===2){
+          const view=new DataView(frame.payload.buffer,frame.payload.byteOffset,frame.payload.byteLength);
+          const username=BufferUtil.readString(view,1);
+          const credential=BufferUtil.readString(view,username.nextOffset);
+          assert.equal(username.value,'alice');
+          assert.equal(credential.value,'synthetic-session-secret');
+          if(tokenGate)return tokenGate(frame);
+        }
+      }
+      return underlying(frame,cid);
+    }
+  });
+  const state=(value:'CLOSED'|'OPEN')=>
+    (h.sdk as unknown as {handleStateChange(s:string):void}).handleStateChange(value);
+  return {...h,authMethods,frameOrder,state,setTokenGate:(gate:(frame:Frame)=>Promise<Frame>)=>{tokenGate=gate;}};
+}
+
+test('socket reconnect negotiates, authenticates the same account and drains exact offline bytes',async()=>{
+  installStorage();
+  const h=reconnectHarness();
+  await h.sdk.login('alice','synthetic');
+  h.transport.open=false; h.state('CLOSED');
+  const id=await h.sdk.sendMessage(conversation,'offline exact signal');
+  const queued=h.sdk.storage.getPendingOutbox()[0];
+  assert.equal(h.sdk.isSessionAuthenticated,false);
+  h.transport.open=true; h.state('OPEN');
+  for(let i=0;i<5;i++)await tick();
+  assert.deepEqual(h.authMethods,[1,2]);
+  assert.deepEqual(h.frameOrder,[FrameType.AUTHENTICATE,FrameType.HANDSHAKE,FrameType.AUTHENTICATE,FrameType.COMMAND]);
+  assert.equal(h.commands.length,1);
+  assert.deepEqual(h.commands[0].payload,queued.payload);
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,MessageDeliveryStatus.COMMITTED);
+  assert.equal(h.sdk.storage.pendingOutboxCount,0);
+});
+
+test('mismatched token resume retains only original queue until same-owner password confirmation',async()=>{
+  installStorage();
+  const h=reconnectHarness();
+  await h.sdk.login('alice','synthetic');
+  h.transport.open=false; h.state('CLOSED');
+  const id=await h.sdk.sendMessage(conversation,'do not lose memory queue');
+  const original=h.sdk.storage.getPendingOutbox();
+  h.setUser('bob');
+  let required=0;
+  h.sdk.on('authenticationRequired',()=>{required++;});
+  h.transport.open=true; h.state('OPEN');
+  for(let i=0;i<5;i++)await tick();
+  assert.equal(required,1);
+  assert.equal(h.sdk.isSessionAuthenticated,false);
+  assert.equal(h.sdk.canReauthenticate,true);
+  assert.deepEqual(h.sdk.storage.getPendingOutbox(),original);
+  assert.equal(h.commands.length,0);
+  h.setUser('alice');
+  assert.equal(await h.sdk.reauthenticate('fresh synthetic password'),true);
+  for(let i=0;i<5;i++)await tick();
+  assert.deepEqual(h.authMethods,[1,2,1]);
+  assert.equal(h.commands.length,1);
+  assert.deepEqual(h.commands[0].payload,original[0].payload);
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,MessageDeliveryStatus.COMMITTED);
+});
+
+test('late token response cannot resume a superseded account generation',async()=>{
+  installStorage();
+  const h=reconnectHarness();
+  await h.sdk.login('alice','synthetic');
+  h.transport.open=false; h.state('CLOSED');
+  await h.sdk.sendMessage(conversation,'alice stranded pending');
+  let finish:((f:Frame)=>void)|undefined;
+  let originalCid=0n;
+  h.setTokenGate(frame=>{originalCid=frame.header.correlationId;return new Promise(resolve=>{finish=resolve;});});
+  h.transport.open=true;h.state('OPEN');
+  for(let i=0;i<5;i++)await tick();
+  assert.ok(finish);
+  h.setUser('bob');
+  await h.sdk.login('bob','synthetic');
+  finish!(auth('alice',originalCid));
+  for(let i=0;i<5;i++)await tick();
+  assert.equal(h.commands.length,0);
+  assert.equal(h.sdk.storage.pendingOutboxCount,0);
+  assert.equal(h.sdk.isSessionAuthenticated,true);
+});
