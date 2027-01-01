@@ -375,4 +375,71 @@ class SqliteClientStorageTest {
             assertThat(db.getPendingOutbox()).isEmpty();
         }
     }
+
+    @Test
+    void testDurableOutboxOrderSurvivesClockRollbackRetryAndVacuum(@TempDir Path directory) throws Exception {
+        UUID conv = UUID.randomUUID();
+        Path dbPath;
+        try (SqliteClientStorage db = new SqliteClientStorage(directory, "queue-order")) {
+            dbPath = db.databasePath();
+            db.enqueueOutbox(new OutboxItem("first", CommandType.SEND_MESSAGE, conv, new byte[]{1}, 200L, 0));
+            db.enqueueOutbox(new OutboxItem("second", CommandType.SEND_MESSAGE, conv, new byte[]{2}, 100L, 0));
+            db.enqueueOutbox(new OutboxItem("third", CommandType.SEND_MESSAGE, conv, new byte[]{3}, 100L, 0));
+            assertThat(db.getPendingOutbox()).extracting(OutboxItem::clientMessageId)
+                    .as("Durable acceptance order, not wall clock")
+                    .containsExactly("first","second","third");
+            db.enqueueOutbox(new OutboxItem("second", CommandType.SEND_MESSAGE, conv, new byte[]{2}, 1L, 0));
+            db.removeOutbox("first");
+            db.enqueueOutbox(new OutboxItem("fourth", CommandType.SEND_MESSAGE, conv, new byte[]{4}, 50L, 0));
+        }
+        try (var raw = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+             var stmt = raw.createStatement()) {
+            stmt.execute("VACUUM");
+        }
+        try (SqliteClientStorage reopened = new SqliteClientStorage(directory, "queue-order")) {
+            var pending = reopened.getPendingOutbox();
+            assertThat(pending).extracting(OutboxItem::clientMessageId).containsExactly("second","third","fourth");
+            assertThat(pending.getFirst().createdAt()).isEqualTo(100L);
+            assertThat(pending.getFirst().retryCount()).isEqualTo(1);
+            assertThat(pending.getFirst().payload()).isEqualTo(new byte[]{2});
+            reopened.removeOutbox("third");
+            assertThat(reopened.getPendingOutbox()).extracting(OutboxItem::clientMessageId)
+                    .containsExactly("second","fourth");
+        }
+    }
+
+    @Test
+    void testLegacyOutboxPreservesPriorOrderingAndAppendsNewAcceptances(@TempDir Path directory) throws Exception {
+        Path path = directory.resolve("legacy-order.db");
+        UUID conv = UUID.randomUUID();
+        try (var raw = DriverManager.getConnection("jdbc:sqlite:" + path);
+             var stmt = raw.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE outbox(client_message_id TEXT PRIMARY KEY, command_type TEXT NOT NULL,
+                        conversation_id TEXT, payload BLOB NOT NULL, created_at INTEGER NOT NULL,
+                        retry_count INTEGER NOT NULL DEFAULT 0)
+                    """);
+            try (var insert = raw.prepareStatement("INSERT INTO outbox VALUES (?, 'SEND_MESSAGE', ?, ?, ?, ?)")) {
+                String[] ids = {"legacy-late", "legacy-early", "legacy-tied"};
+                long[] times = {200L,100L,100L};
+                for (int i=0;i<ids.length;i++) {
+                    insert.setString(1,ids[i]);insert.setString(2,conv.toString());
+                    insert.setBytes(3,new byte[]{(byte)i});insert.setLong(4,times[i]);insert.setInt(5,i);
+                    insert.executeUpdate();
+                }
+            }
+        }
+        try (SqliteClientStorage migrated = new SqliteClientStorage(directory,"legacy-order")) {
+            assertThat(migrated.getPendingOutbox()).extracting(OutboxItem::clientMessageId)
+                    .containsExactly("legacy-early","legacy-tied","legacy-late");
+            migrated.enqueueOutbox(new OutboxItem("new-wake",CommandType.SEND_MESSAGE,conv,new byte[]{9},1L,0));
+            assertThat(migrated.getPendingOutbox()).extracting(OutboxItem::clientMessageId)
+                    .containsExactly("legacy-early","legacy-tied","legacy-late","new-wake");
+        }
+        try (SqliteClientStorage reopened = new SqliteClientStorage(directory,"legacy-order")) {
+            assertThat(reopened.getPendingOutbox()).extracting(OutboxItem::clientMessageId)
+                    .containsExactly("legacy-early","legacy-tied","legacy-late","new-wake");
+            assertThat(reopened.getPendingOutbox()).extracting(OutboxItem::retryCount).containsExactly(1,2,0,0);
+        }
+    }
 }
