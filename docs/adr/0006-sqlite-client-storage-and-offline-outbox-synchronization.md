@@ -184,7 +184,9 @@ device, command identity and matching local row. A local transaction failure
 cannot publish an item. A prospective online receipt future is registered
 before the local transaction, so a running worker cannot settle a newly
 visible row before its submitter has a receipt slot. Failed transactions
-discard those unpublished receipt slots. Local acceptance is still reported
+discard those unpublished receipt slots. The receipt slot's atomic handoff
+ensures that a local deferral cannot replace an already claimed transport
+result even if a disconnect races publication of the acceptance wake. Local acceptance is still reported
 with sequence zero when delivery is deferred.
 
 The worker is bound to both the immutable account session and the current

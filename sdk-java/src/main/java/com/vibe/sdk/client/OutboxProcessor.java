@@ -23,6 +23,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Single ordered delivery owner for every locally accepted message. */
@@ -44,7 +45,13 @@ public final class OutboxProcessor implements AutoCloseable {
     private final Runnable beforeRelease;
 
     record Ticket(String clientMessageId, UUID messageId, VibeClient.DeliveryEpoch epoch,
-                  CompletableFuture<CommandResultPayload> result) {
+                  CompletableFuture<CommandResultPayload> result, AtomicInteger phase) {
+        // WAITING=0, transport owner CLAIMED=1, receipt decided=2.
+        // A connection change between persistence and wake publication must
+        // never replace an already claimed transport result with a local ACK.
+        boolean claim() { return phase.compareAndSet(0,1); }
+        boolean decideLocal() { return phase.compareAndSet(0,2); }
+        boolean decideOutcome() { return phase.getAndSet(2)!=2; }
         CommandResultPayload localReceipt() {
             return CommandResultPayload.success(0L,0L,messageId.toString().getBytes(StandardCharsets.UTF_8));
         }
@@ -63,15 +70,17 @@ public final class OutboxProcessor implements AutoCloseable {
         synchronized (client) {
             VibeClient.DeliveryEpoch epoch=client.activeDeliveryEpoch();
             if (epoch != null && epoch.session()!=expected) epoch=null;
-            Ticket ticket=new Ticket(clientMessageId,messageId,epoch,new CompletableFuture<>());
+            Ticket ticket=new Ticket(clientMessageId,messageId,epoch,new CompletableFuture<>(),new AtomicInteger());
             if (epoch!=null) receipts.put(clientMessageId,ticket);
             return ticket;
         }
     }
 
     void discard(Ticket ticket, Throwable failure) {
-        receipts.remove(ticket.clientMessageId(),ticket);
-        ticket.result().completeExceptionally(failure);
+        if(ticket.decideOutcome()) {
+            receipts.remove(ticket.clientMessageId(),ticket);
+            ticket.result().completeExceptionally(failure);
+        }
     }
 
     void accepted(VibeClient.LocalSession owner, Ticket ticket) {
@@ -85,8 +94,10 @@ public final class OutboxProcessor implements AutoCloseable {
             if (ticket.epoch()==null || !ticket.epoch().equals(now) || ticket.epoch().equals(blocked.get())) {
                 // A worker may already have removed the ticket to publish
                 // an authoritative result; do not race it with a local ACK.
-                if (ticket.epoch()==null || receipts.remove(ticket.clientMessageId(),ticket))
+                if (ticket.decideLocal()) {
+                    receipts.remove(ticket.clientMessageId(),ticket);
                     ticket.result().complete(ticket.localReceipt());
+                }
             }
         }
         if (wake) scheduleRequested();
@@ -132,13 +143,19 @@ public final class OutboxProcessor implements AutoCloseable {
     }
 
     private void finish(OutboxItem item, CommandResultPayload result) {
-        Ticket ticket=receipts.remove(item.clientMessageId());
-        if(ticket!=null) ticket.result().completeAsync(() -> result);
+        Ticket ticket=receipts.get(item.clientMessageId());
+        if(ticket!=null && ticket.decideOutcome()) {
+            receipts.remove(item.clientMessageId(),ticket);
+            ticket.result().completeAsync(() -> result);
+        }
     }
 
     private void fail(OutboxItem item, Throwable failure) {
-        Ticket ticket=receipts.remove(item.clientMessageId());
-        if(ticket!=null) CompletableFuture.runAsync(() -> ticket.result().completeExceptionally(failure));
+        Ticket ticket=receipts.get(item.clientMessageId());
+        if(ticket!=null && ticket.decideOutcome()) {
+            receipts.remove(item.clientMessageId(),ticket);
+            CompletableFuture.runAsync(() -> ticket.result().completeExceptionally(failure));
+        }
     }
 
     // Completing application futures can run arbitrary user continuations.
@@ -146,15 +163,19 @@ public final class OutboxProcessor implements AutoCloseable {
     // next message cannot prevent the worker from processing it.
     private void deferEpoch(VibeClient.DeliveryEpoch epoch) {
         receipts.forEach((id,ticket) -> {
-            if(epoch.equals(ticket.epoch()) && receipts.remove(id,ticket))
+            if(epoch.equals(ticket.epoch()) && ticket.decideLocal()) {
+                receipts.remove(id,ticket);
                 ticket.result().completeAsync(ticket::localReceipt);
+            }
         });
     }
 
     private void failAll(Throwable failure) {
         receipts.forEach((id,ticket) -> {
-            if(receipts.remove(id,ticket))
+            if(ticket.decideOutcome()) {
+                receipts.remove(id,ticket);
                 CompletableFuture.runAsync(() -> ticket.result().completeExceptionally(failure));
+            }
         });
     }
 
@@ -188,14 +209,19 @@ public final class OutboxProcessor implements AutoCloseable {
                             return;
                         }
                         if(item.commandType()==CommandType.SEND_MESSAGE && !storage.isCurrentQueuedMessage(item)) {
-                            Ticket already=receipts.remove(item.clientMessageId());
-                            if(already!=null) already.result().completeAsync(already::localReceipt);
+                            Ticket already=receipts.get(item.clientMessageId());
+                            if(already!=null && already.decideLocal()) {
+                                receipts.remove(item.clientMessageId(),already);
+                                already.result().completeAsync(already::localReceipt);
+                            }
                             continue;
                         }
                         CommandPayload payload=new CommandPayload(item.commandType(),item.clientMessageId(),
                                 item.conversationId(),item.payload());
                         long cid=client.nextCorrelationId();
                         Frame frame=Frame.create(FrameType.COMMAND,cid,payload.encode());
+                        Ticket ticket=receipts.get(item.clientMessageId());
+                        if(ticket!=null) ticket.claim();
                         Frame response=client.sendForDeliveryEpoch(expected,frame,cid).get(10,TimeUnit.SECONDS);
                         if(response.type()!=FrameType.COMMAND_RESULT)
                             throw new IOException("Unexpected response to queued command: "+response.type());
