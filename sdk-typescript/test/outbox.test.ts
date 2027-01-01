@@ -550,3 +550,25 @@ test('final persistent delete failure is retried and a never-persisted memory-on
   assert.equal(memoryOnly.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,
     MessageDeliveryStatus.COMMITTED);
 });
+
+test('SDK announces the optimistic row before any transport receipt', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice','synthetic');
+  const queued: Array<[string,string | undefined,number]> = [];
+  const settled: string[] = [];
+  h.sdk.on('outboxQueued' as never, ((scope: string) => {
+    queued.push([scope,h.sdk.storage.getMessages(scope)[0]?.status,h.sdk.storage.getPendingOutbox().length]);
+  }) as never);
+  h.sdk.on('outboxSettled', scope=>{settled.push(scope);});
+  let finish!: (frame:Frame)=>void;
+  h.setReply(()=>new Promise(resolve=>{finish=resolve;}));
+  const sending=h.sdk.sendMessage(conversation,'pending visible');
+  await tick();
+  assert.deepEqual(queued,[[conversation,MessageDeliveryStatus.PENDING_OUTBOX,1]]);
+  assert.deepEqual(settled,[]);
+  finish(success(h.commands[0],43n));
+  await sending;
+  assert.deepEqual(settled,[conversation]);
+  assert.equal(h.sdk.storage.getMessages(conversation)[0].seqNumber,43n);
+});
