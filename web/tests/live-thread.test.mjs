@@ -227,3 +227,104 @@ test('re-authenticate same account without reloading a tab-only queue',async()=>
     assert.equal(await page.getByText('preserve tab only through reconnect',{exact:true}).count(),1);
   }finally{await browser?.close();await server.close();}
 });
+
+test('a real outbox capacity rejection preserves exact composer text',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();
+    const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    assert.equal(await page.evaluate(()=>window.fixtureFillOutbox()),128);
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('  preserve rejected draft  ');
+    await composer.press('Enter');
+    await page.getByRole('alert',{name:'Message not queued'}).waitFor({timeout:3000});
+    assert.equal(await composer.inputValue(),'  preserve rejected draft  ');
+    assert.equal(await page.getByText('preserve rejected draft',{exact:true}).count(),0);
+    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),128);
+    // A real lock delays the capacity decision while the user edits.
+    await page.evaluate(()=>window.fixtureHoldMutation());
+    await composer.fill('second rejected text');await composer.press('Enter');
+    await page.getByRole('button',{name:'Sending...'}).waitFor({timeout:3000});
+    await composer.fill('newer unsent draft');
+    await page.evaluate(()=>window.fixtureReleaseMutation());
+    await page.getByRole('alert',{name:'Message not queued'}).waitFor({timeout:3000});
+    assert.equal(await composer.inputValue(),'newer unsent draft');
+    await page.getByRole('button',{name:'Restore unsent draft'}).click();
+    assert.equal(await composer.inputValue(),'second rejected text');
+    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),128);
+    await page.getByText('Second room',{exact:true}).click();
+    assert.equal(await composer.inputValue(),'');
+    await composer.fill('different room draft');
+    await page.getByText('Actual room',{exact:true}).click();
+    assert.equal(await composer.inputValue(),'second rejected text');
+    await page.getByText('Second room',{exact:true}).click();
+    assert.equal(await composer.inputValue(),'different room draft');
+  }finally{await browser?.close();await server.close();}
+});
+
+test('a queue-accepted send clears once even before its transport receipt',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();
+    const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('first submitted');await composer.press('Enter');
+    await page.getByText('first submitted',{exact:true}).waitFor();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend());
+    await page.getByRole('button',{name:'Send',exact:true}).waitFor({timeout:3000});
+    assert.equal(await composer.inputValue(),'');
+    await composer.fill('next draft');
+    await page.evaluate(()=>window.fixtureFinishSend());
+    await page.getByRole('status',{name:'COMMITTED'}).waitFor();
+    assert.equal(await composer.inputValue(),'next draft');
+    assert.equal(await page.getByText('first submitted',{exact:true}).count(),1);
+    await page.evaluate(()=>window.fixtureHoldMutation());
+    await composer.fill('queued after lock');await composer.press('Enter');
+    await page.getByRole('button',{name:'Sending...'}).waitFor({timeout:3000});
+    await composer.fill('edited while acquiring lock');
+    await page.evaluate(()=>window.fixtureReleaseMutation());
+    await page.getByText('queued after lock',{exact:true}).waitFor();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend());
+    await page.getByRole('button',{name:'Send',exact:true}).waitFor({timeout:3000});
+    assert.equal(await composer.inputValue(),'edited while acquiring lock');
+    await page.evaluate(()=>window.fixtureFinishSend());
+    assert.equal(await page.getByText('queued after lock',{exact:true}).count(),1);
+  }finally{await browser?.close();await server.close();}
+});
+
+test('unsupported staged metadata cannot silently submit a partial text message',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();
+    const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const room='00000000-0000-4000-8000-000000000002';
+    await page.evaluate(room=>window.fixtureReceive(room,'other message'),room);
+    await page.getByText('other message',{exact:true}).waitFor();
+    await page.getByTitle('Reply to message').click();
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('text with metadata');await composer.press('Enter');
+    await page.getByRole('alert',{name:'Message not queued'}).waitFor();
+    assert.equal(await composer.inputValue(),'text with metadata');
+    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),0);
+    await page.getByRole('button',{name:'Remove staged reply',exact:true}).click();
+    await page.locator('input[type=file]').setInputFiles({name:'fixture.txt',mimeType:'text/plain',buffer:Buffer.from('fixture')});
+    await page.getByText('fixture.txt',{exact:true}).waitFor();
+    await composer.press('Enter');
+    await page.getByRole('alert',{name:'Message not queued'}).waitFor();
+    assert.equal(await composer.inputValue(),'text with metadata');
+    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),0);
+    assert.equal(await page.evaluate(()=>window.fixtureHasPendingSend()),false);
+  }finally{await browser?.close();await server.close();}
+});

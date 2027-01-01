@@ -115,7 +115,11 @@ export class VibeClient {
     const list = this.listeners[event];
     if (list) {
       for (const fn of [...list]) {
-        (fn as any)(...args);
+        // Subscribers observe protocol state; an exception in one UI
+        // callback must not turn a locally accepted command into a reject
+        // or prevent other observers and the transport drain from running.
+        try { (fn as any)(...args); }
+        catch { console.warn('Vibe event listener failed:', event); }
       }
     }
   }
@@ -397,7 +401,8 @@ export class VibeClient {
     throw new Error(`Unexpected frame type: ${resp.header.type}`);
   }
 
-  public async sendMessage(conversationId: string, content: string): Promise<string> {
+  public async sendMessage(conversationId: string, content: string,
+      options: {waitForDrain?: boolean} = {}): Promise<string> {
     this.ensureAuth();
     const messageId = this.randomUUID();
     const clientMsgId = `m-${this.randomUUID()}`;
@@ -445,7 +450,10 @@ export class VibeClient {
     });
     if (sameScope()) this.emit('outboxQueued', conversationId);
     if (sameScope()) this.reportOutboxDurability(durable);
-    if (sameScope() && this.authReady && this.transport.isOpen()) await this.drainOutbox();
+    if (sameScope() && this.authReady && this.transport.isOpen()) {
+      const draining = this.drainOutbox();
+      if (options.waitForDrain !== false) await draining;
+    }
     return messageId;
   }
 

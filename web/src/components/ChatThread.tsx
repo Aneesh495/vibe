@@ -15,6 +15,17 @@ interface StagedReply {
   content: string;
 }
 
+interface ComposerDraft {
+  text: string;
+  revision: number;
+  sending: boolean;
+  error: string | null;
+  rejectedText: string | null;
+}
+const newDraft = (): ComposerDraft => ({
+  text: '', revision: 0, sending: false, error: null, rejectedText: null,
+});
+
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '🎉', '🔥', '🚀'];
 
 export const ChatThread: React.FC<ChatThreadProps> = ({
@@ -27,6 +38,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [rejectedText, setRejectedText] = useState<string | null>(null);
   const [stagedReply, setStagedReply] = useState<StagedReply | null>(null);
   const [stagedAttachment, setStagedAttachment] = useState<{ name: string; size: number } | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -34,10 +47,34 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const scope = useRef({client, conversationId: conversation?.conversationId, currentUserId});
+  const draftStore = useRef({client, currentUserId, entries: new Map<string, ComposerDraft>()});
+  const scope = useRef({client, conversationId: conversation?.conversationId, currentUserId,
+    draft: null as ComposerDraft | null});
+  const renderDraft = (draft: ComposerDraft | null) => {
+    setInput(draft?.text ?? '');
+    setSending(draft?.sending ?? false);
+    setSubmitError(draft?.error ?? null);
+    setRejectedText(draft?.rejectedText ?? null);
+  };
+  const editDraft = (text: string) => {
+    const draft = scope.current.draft;
+    if (!draft) return;
+    draft.text = text;
+    draft.revision++;
+    renderDraft(draft);
+  };
   useLayoutEffect(() => {
-    scope.current = {client, conversationId: conversation?.conversationId, currentUserId};
-    setSending(false);
+    if (draftStore.current.client !== client || draftStore.current.currentUserId !== currentUserId) {
+      draftStore.current = {client, currentUserId, entries: new Map()};
+    }
+    const conversationId = conversation?.conversationId;
+    let draft = conversationId ? draftStore.current.entries.get(conversationId) : undefined;
+    if (conversationId && !draft) {
+      draft = newDraft();
+      draftStore.current.entries.set(conversationId, draft);
+    }
+    scope.current = {client, conversationId, currentUserId, draft: draft ?? null};
+    renderDraft(draft ?? null);
   }, [client, conversation?.conversationId, currentUserId]);
 
   const loadMessages = () => {
@@ -75,25 +112,43 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if ((!input.trim() && !stagedAttachment) || !conversation || sending) return;
-
-    const text = input.trim();
-    const expectedScope = scope.current;
-    setInput('');
-    setSending(true);
+    const draft = scope.current.draft;
+    if (!draft || !conversation || draft.sending || !draft.text.trim()) return;
+    const raw = draft.text;
+    const revision = draft.revision;
+    // This browser path sends text only; do not imply a local attachment
+    // or staged reply has been delivered without protocol support.
+    if (stagedAttachment || stagedReply) {
+      draft.error = 'Attachments and reply metadata are not supported in this send path. Remove the staged item to send text.';
+      draft.rejectedText = raw;
+      renderDraft(draft);
+      return;
+    }
+    draft.sending = true;
+    draft.error = null;
+    draft.rejectedText = null;
+    renderDraft(draft);
 
     try {
-      await client.sendMessage(conversation.conversationId, text);
-      if (scope.current === expectedScope) {
-        loadMessages();
-        setStagedReply(null);
-        setStagedAttachment(null);
+      // Acceptance here means a local queue entry exists, not that a
+      // remote receipt arrived. Clear only the exact submitted revision.
+      await client.sendMessage(conversation.conversationId, raw.trim(), {waitForDrain: false});
+      if (draft.revision === revision) {
+        draft.text = '';
+        draft.revision++;
       }
-    } catch (err: any) {
-      console.error('Failed to send:', err);
+      if (scope.current.draft === draft) loadMessages();
+    } catch (err: unknown) {
+      draft.error = err instanceof Error && err.message === 'Outbox is full'
+        ? 'Outbox is full. Your message was not queued.'
+        : 'Your message was not queued. Check the connection or message and try again.';
+      draft.rejectedText = raw;
+      // Leave any replacement draft alone. The failed text remains
+      // available through an explicit restore action.
     } finally {
-      if (scope.current === expectedScope) {
-        setSending(false);
+      draft.sending = false;
+      if (scope.current.draft === draft) {
+        renderDraft(draft);
         bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
       }
     }
@@ -350,6 +405,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             </span>
             <button
               onClick={() => setStagedReply(null)}
+              aria-label="Remove staged reply"
               style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 13 }}
             >
               ✕
@@ -369,6 +425,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             </span>
             <button
               onClick={() => setStagedAttachment(null)}
+              aria-label="Remove staged attachment"
               style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 13 }}
             >
               ✕
@@ -386,7 +443,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               <button
                 key={emoji}
                 onClick={() => {
-                  setInput(prev => prev + emoji);
+                  editDraft((scope.current.draft?.text ?? '') + emoji);
                   setShowEmojiPicker(false);
                 }}
                 style={{
@@ -397,6 +454,21 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 {emoji}
               </button>
             ))}
+          </div>
+        )}
+
+        {submitError && (
+          <div role="alert" aria-label="Message not queued" style={{
+            padding:'8px 16px', fontSize:12, color:'var(--status-danger)',
+            display:'flex', alignItems:'center', gap:8, flexWrap:'wrap'
+          }}>
+            <span>{submitError}</span>
+            {rejectedText !== null && rejectedText !== input && (
+              <button type="button" className="btn-secondary"
+                onClick={() => editDraft(rejectedText)}>
+                Restore unsent draft
+              </button>
+            )}
           </div>
         )}
 
@@ -431,7 +503,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
           <input
             value={input}
-            onChange={e => setInput(e.target.value)}
+            onChange={e => editDraft(e.target.value)}
             onKeyDown={e => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -442,7 +514,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             style={{ flex: 1, fontSize: 13, padding: '8px 12px' }}
           />
 
-          <button type="submit" className="btn-primary" disabled={sending || (!input.trim() && !stagedAttachment)}>
+          <button type="submit" className="btn-primary" disabled={sending || !input.trim()}>
             {sending ? 'Sending...' : 'Send'}
           </button>
         </form>
