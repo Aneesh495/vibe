@@ -15,6 +15,14 @@ jobs:
           distribution: temurin
           java-version: '21'
       - run: make verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibe-java-distributions-${{ github.sha }}
+          path: |
+            server/build/distributions/server-2.0.0.tar
+            desktop/build/distributions/desktop-2.0.0.tar
+            build/java-distributions-manifest.json
+          if-no-files-found: error
       - run: make clean && git diff --exit-code -- reports/
   web:
     runs-on: ubuntu-24.04
