@@ -56,6 +56,8 @@ export class VibeClient {
   private authGeneration = 0;
   private authReady = false;
   private drainingGeneration: number | null = null;
+  private drainPromise: Promise<void> | null = null;
+  private drainRequestedGeneration: number | null = null;
   private blockedDrainGeneration: number | null = null;
 
   private correlationSeq = 1n;
@@ -306,10 +308,11 @@ export class VibeClient {
     this.ensureAuth();
     const messageId = this.randomUUID();
     const clientMsgId = `m-${this.randomUUID()}`;
+    const createdAt = Date.now();
 
     const cmdBody = encodeSendMessageCommand({
       commandId: this.randomUUID(),
-      timestamp: BigInt(Date.now()),
+      timestamp: BigInt(createdAt),
       callerUserId: this.authenticatedUserId!,
       callerDeviceId: this.config.deviceId,
       clientMessageId: clientMsgId,
@@ -335,7 +338,7 @@ export class VibeClient {
       commandType: CommandType.SEND_MESSAGE,
       conversationId,
       payload: cmdPayload,
-      createdAt: Date.now(),
+      createdAt,
       retryCount: 0,
     });
     storage.saveMessage({
@@ -344,7 +347,7 @@ export class VibeClient {
       senderId: owner!,
       seqNumber: 0n,
       content,
-      timestamp: Date.now(),
+      timestamp: createdAt,
       status: MessageDeliveryStatus.PENDING_OUTBOX,
     });
     if (sameScope()) this.emit('outboxQueued', conversationId);
@@ -446,23 +449,39 @@ export class VibeClient {
     });
   }
 
-  private async drainOutbox(): Promise<void> {
+  private drainOutbox(): Promise<void> {
     const generation = this.authGeneration;
+    if (!this.authenticatedUserId || !this.authReady || !this.transport.isOpen() ||
+        this.blockedDrainGeneration === generation) return Promise.resolve();
+    if (this.drainingGeneration === generation && this.drainPromise) {
+      this.drainRequestedGeneration = generation;
+      return this.drainPromise;
+    }
+    this.drainingGeneration = generation;
+    const pending = this.drainForGeneration(generation);
+    this.drainPromise = pending;
+    return pending;
+  }
+
+  private async drainForGeneration(generation: number): Promise<void> {
     const storage = this.activeStorage;
     const userId = this.authenticatedUserId;
     const current = () => generation === this.authGeneration && storage === this.activeStorage &&
       this.authReady && this.transport.isOpen() && userId === this.authenticatedUserId;
-    if (!userId || !current() || this.drainingGeneration === generation ||
-        this.blockedDrainGeneration === generation) return;
-    this.drainingGeneration = generation;
     let unsettledHead = false;
     try {
+      if (!userId || !current()) return;
+      do {
+      if (this.drainRequestedGeneration === generation) this.drainRequestedGeneration = null;
       await storage.withSharedDrain(async () => {
       while (current()) {
         const attempt = await storage.nextSharedOutboxAttempt();
         if (!current()) return;
         const item = attempt.item;
-        if (!item) return;
+        if (!item) {
+          if (storage.getPendingOutbox().length) this.reportOutboxDurability(attempt.durable);
+          return;
+        }
         unsettledHead = true;
         const message = decodeQueuedSend(item, userId);
         this.reportOutboxDurability(attempt.durable);
@@ -520,6 +539,7 @@ export class VibeClient {
         if (current()) this.emit('outboxSettled', message.conversationId);
       }
       });
+      } while (current() && !unsettledHead && this.drainRequestedGeneration === generation);
     } catch {
       // Transport loss, malformed response and failed acknowledgement leave the queue intact.
     } finally {
@@ -529,7 +549,11 @@ export class VibeClient {
       if (unsettledHead && generation === this.authGeneration && storage === this.activeStorage) {
         this.blockedDrainGeneration = generation;
       }
-      if (this.drainingGeneration === generation) this.drainingGeneration = null;
+      if (this.drainRequestedGeneration === generation) this.drainRequestedGeneration = null;
+      if (this.drainingGeneration === generation) {
+        this.drainingGeneration = null;
+        this.drainPromise = null;
+      }
     }
   }
 
