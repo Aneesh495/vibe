@@ -65,6 +65,40 @@ For a newly generated send identity, the cache row and exact encoded command are
 
 The background worker validates the queued command against the corresponding local row before sending. Both direct and background command results use `resolveQueuedMessage`: an explicit success commits the pending status, an explicit rejection marks it failed, and the matching command is consumed atomically. A previously delivered/read state is not downgraded by a later result. An already consumed command is a no-op. Transport failures retain the original bytes, including the client message ID. The transaction is serialized on the storage connection; neither a separate message write nor an independent queue delete is a sufficient commit boundary.
 
-The local transaction establishes `message pending iff paired with an outbox item` for newly queued requests until authoritative delivery may advance status while retaining the item. This is not a distributed exactly-once guarantee; server deduplication and authenticated reconnection must also hold. Account/server partitioning of legacy Java storage, competing direct/drain sends, and restart/session-generation reconciliation remain separate concerns. No existing legacy inconsistency is silently repaired by this change.
+The local transaction establishes `message pending iff paired with an outbox item` for newly queued requests until authoritative delivery may advance status while retaining the item. This is not a distributed exactly-once guarantee; server deduplication and authenticated reconnection must also hold. Competing direct/drain sends and complete restart/session-generation reconciliation remain separate concerns. The Java client now opens account/server/device-scoped databases rather than the legacy device-only database. No existing legacy inconsistency is silently repaired by this change.
 
 Regression coverage uses a real SQLite insert trigger and a loopback Java server to show failed local persistence cannot produce a server event. Storage tests also force failure of the queue deletion after the status update, reopen the database, and verify exact retained payload and independent queued items before a successful terminal transition.
+
+## Authenticated Java cache boundaries and offline enqueue
+
+The client selects a database only after an authenticated server result
+identifies the account. Its name is a SHA-256 digest of length-prefixed
+host, port, TLS mode, device ID and verified user ID. This is a namespace,
+not encryption or an authorization credential. The previous device-only
+database is left untouched because its account ownership cannot be inferred.
+A different server or account receives a different cache and outbox.
+
+A live transport is not equivalent to an authenticated session. Successful
+login/resume binds the returned account to that exact connection. A
+transport drop retains the last verified local account, but an explicit
+logout, rejected authentication or rejected resume removes local send
+authority. Switching users requires logout and a fresh connection; an
+overlapping authentication is rejected. An offline `sendMessage` reports
+a local-only success (assigned sequence and committed timestamp both zero)
+only after the paired SQLite transaction succeeds. No command is sent
+until its original account session is authenticated. Other mutating APIs
+remain online-only.
+
+Direct command completions and outbox drains retain their original storage
+handle. The drain verifies the encoded caller/device/command identity and
+checks the bound session before sending. The desktop cache models discard
+prior account selections and ignore scheduled refreshes from a different
+client/account. This prevents the Java cache from exposing another account's
+local rows merely because the same device directory is reused.
+
+The native loopback tests exercise a disconnected but previously authenticated
+client, sequential distinct users sharing a device directory, and an explicit
+rejected login. Offline persistence is checked by reopening the exact account
+database, with logout refusing another enqueue. These tests do not establish
+encrypted storage, cross-process single-owner delivery, loss of a real server
+ACK with restart recovery, or complete exactly-once guarantees.

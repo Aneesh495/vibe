@@ -153,7 +153,7 @@ class VibeClientIntegrationTest {
             assertThat(client.createConversation(ConversationType.GROUP, "Atomic group",
                     List.of(client.authenticatedUserId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
             UUID convId = client.storage().getAllConversations().get(0).conversationId();
-            String db = "jdbc:sqlite:" + clientDir.resolve("vibe-client-test-dev-atomic.db").toAbsolutePath();
+            String db = "jdbc:sqlite:" + client.storage().databasePath().toAbsolutePath();
             try (var conn = DriverManager.getConnection(db); var stmt = conn.createStatement()) {
                 stmt.execute("CREATE TRIGGER reject_outbox BEFORE INSERT ON outbox "
                         + "BEGIN SELECT RAISE(ABORT, 'fixture outbox insert rejected'); END");
@@ -213,6 +213,7 @@ class VibeClientIntegrationTest {
             var accepted = client.sendMessage(conv, "offline fixture", null).get(5, TimeUnit.SECONDS);
             assertThat(accepted.isSuccess()).isTrue();
             assertThat(accepted.assignedSeq()).isZero();
+            assertThat(accepted.committedTimestamp()).isZero();
             assertThat(client.storage().getPendingOutbox()).hasSize(1);
             var message = client.storage().getMessages(conv, 10, 0).getFirst();
             assertThat(message.status()).isEqualTo(com.vibe.sdk.storage.MessageDeliveryStatus.PENDING_OUTBOX);
@@ -222,6 +223,21 @@ class VibeClientIntegrationTest {
                             client.storage().getPendingOutbox().getFirst().payload()));
             assertThat(command.messageId()).isEqualTo(message.messageId());
             assertThat(command.callerUserId()).isEqualTo(auth.userId());
+            Path database = client.storage().databasePath();
+            client.logout().get(5, TimeUnit.SECONDS);
+            assertThat(client.authenticatedUserId()).isNull();
+            org.assertj.core.api.Assertions.assertThatThrownBy(client::storage)
+                    .isInstanceOf(IllegalStateException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    client.sendMessage(conv, "must not enqueue after logout", null).get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class);
+            String name = database.getFileName().toString().replaceFirst("\\.db$", "");
+            try (var reopened = new com.vibe.sdk.storage.SqliteClientStorage(database.getParent(), name)) {
+                assertThat(reopened.getPendingOutbox()).hasSize(1);
+                assertThat(reopened.getPendingOutbox().getFirst().clientMessageId()).isEqualTo(command.clientMessageId());
+                assertThat(reopened.getMessages(conv, 10, 0)).extracting(StoredMessage::content)
+                        .containsExactly("offline fixture");
+            }
         }
     }
 
@@ -253,6 +269,7 @@ class VibeClientIntegrationTest {
             assertThat(bob.storage().getConversation(firstConversation)).isEmpty();
             assertThat(bob.storage().getMessages(firstConversation, 10, 0)).isEmpty();
             assertThat(bob.storage().getAllConversations()).isEmpty();
+            assertThat(bob.storage().getPendingOutbox()).isEmpty();
             assertThat(bob.createConversation(ConversationType.GROUP, "Bob fixture",
                     List.of(auth.userId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
             assertThat(bob.storage().getAllConversations()).extracting(StoredConversation::title)
