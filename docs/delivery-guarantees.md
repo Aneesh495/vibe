@@ -70,3 +70,7 @@ When a client reconnects after an outage or slow-consumer eviction:
    ```
 4. Missed messages are replayed sequentially over the socket.
 5. If the user joined recently and the conversation enforces `HistoryVisibility.FROM_JOIN`, replay filters out all messages committed prior to the user's join sequence.
+
+### Reply identity during recovery and replay
+
+The durable message snapshot contains the original message UUID and optional reply-to message UUID. Restoring a snapshot copies both, including a null reply for an ordinary or legacy message. WAL recovery preserves later reply commands through the same state-machine path. When delivery reconstructs a committed message for cursor-based resumption, the wire event carries that same reply UUID rather than synthesizing a new or absent parent link. The resumed event identity is separate from the durable message identity. The native local-durability test writes a parent and reply before a snapshot and another reply after it, restarts against the real WAL, and checks exact UUIDs, order, content, and both reply edges. The delivery test decodes resumed wire payloads and checks their parent link. This guarantee concerns authoritative server recovery and delivery; it does not establish desktop reply-link storage or rendering.

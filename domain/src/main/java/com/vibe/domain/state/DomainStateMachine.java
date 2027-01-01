@@ -600,7 +600,8 @@ public final class DomainStateMachine {
             for (Message.MessageSnapshot m : snapshot.messages()) {
                 Message msg = new Message(
                         m.messageId(), m.conversationId(), m.seq(), m.senderUserId(),
-                        m.clientMessageId(), m.content(), m.sentAt(), m.editedAt(), m.deleted(), m.attachment()
+                        m.clientMessageId(), m.content(), m.sentAt(), m.editedAt(), m.deleted(), m.attachment(),
+                        m.replyToMessageId()
                 );
                 if (m.reactions() != null) {
                     m.reactions().forEach((emoji, userList) -> {
