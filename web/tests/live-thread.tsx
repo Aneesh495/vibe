@@ -17,6 +17,24 @@ VibeClient.prototype.login = async function () {
 
 let seq = 0n;
 Object.assign(window, {
+  fixtureQueue(conversationId: string, messageId: string, content: string) {
+    if (!signedIn) throw new Error('Fixture has not authenticated');
+    signedIn.storage.saveMessage({
+      messageId, conversationId, senderId: 'reader', seqNumber: 0n, content,
+      timestamp: 1750000000000, status: MessageDeliveryStatus.PENDING_OUTBOX,
+    });
+    // Seed a visible optimistic message; receipt below emits no network event.
+    const event = {eventId: messageId, conversationId, senderId: 'reader', seqNumber: 0n};
+    signedIn.emit('message', event as Parameters<VibeEventMap['message']>[0], content);
+  },
+  fixtureSettle(conversationId: string, messageId: string, rejected: boolean) {
+    if (!signedIn) throw new Error('Fixture has not authenticated');
+    const row = signedIn.storage.getMessages(conversationId).find(m=>m.messageId===messageId);
+    if (!row) throw new Error('Pending fixture row absent');
+    signedIn.storage.saveMessage({...row, seqNumber: rejected?0n:42n,
+      status: rejected?MessageDeliveryStatus.FAILED:MessageDeliveryStatus.COMMITTED});
+    signedIn.emit('outboxSettled' as never, conversationId as never);
+  },
   fixtureReceive(conversationId: string, content: string) {
     if (!signedIn) throw new Error('Fixture has not authenticated');
     seq += 1n;
