@@ -41,6 +41,7 @@ export type VibeEventMap = {
   message: (event: ConversationEventPayload, content: string) => void;
   outboxQueued: (conversationId: string) => void;
   outboxSettled: (conversationId: string) => void;
+  outboxDurability: (durable: boolean, pending: number) => void;
   reaction: (convId: string, msgId: string, emoji: string, userId: string) => void;
   typing: (convId: string, userId: string, typing: boolean) => void;
   error: (code: number, message: string) => void;
@@ -53,6 +54,8 @@ export class VibeClient {
   private activeStorage = new VibeClientStorage();
   private accountStores = new Map<string, VibeClientStorage>();
   public get storage(): VibeClientStorage { return this.activeStorage; }
+  public get isTransportOpen(): boolean { return this.transport.isOpen(); }
+  public get isSessionAuthenticated(): boolean { return this.authReady && this.authenticatedUserId !== null; }
   private authGeneration = 0;
   private authReady = false;
   private drainingGeneration: number | null = null;
@@ -230,6 +233,7 @@ export class VibeClient {
         this.activeStorage = storage;
         this.authReady = true;
         this.emit('authenticated', result.userId, result.token);
+        this.reportOutboxDurability(storage.outboxDurable);
         this.resubscribeConversations();
         void this.drainOutbox();
       }
@@ -251,7 +255,21 @@ export class VibeClient {
     }
   }
 
+  /** Storage recovery is deliberately separate from transport retry. */
+  public async retryOutboxStorage(): Promise<boolean> {
+    this.ensureAuth();
+    const storage=this.activeStorage, generation=this.authGeneration;
+    const owner=this.authenticatedUserId;
+    const durable=await storage.retrySharedOutboxPersistence();
+    if (generation!==this.authGeneration || storage!==this.activeStorage || owner!==this.authenticatedUserId) {
+      return false;
+    }
+    this.reportOutboxDurability(durable);
+    return durable;
+  }
+
   private reportOutboxDurability(durable: boolean): void {
+    this.emit('outboxDurability', durable, this.storage.pendingOutboxCount);
     if (!durable) this.emit('error', ClientErrorCode.OUTBOX_STORAGE_UNAVAILABLE,
       'Outbox changes are retained in memory; reload durability is unavailable.');
   }

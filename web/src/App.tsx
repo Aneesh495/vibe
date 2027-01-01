@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { StoredConversation, VibeClient } from '@vibe/sdk';
+import React, { useState, useEffect, useRef } from 'react';
+import { ClientErrorCode, StoredConversation, VibeClient } from '@vibe/sdk';
 import { AuthModal } from './components/AuthModal';
 import { ChatSidebar } from './components/ChatSidebar';
 import { ChatThread } from './components/ChatThread';
@@ -25,35 +25,24 @@ export const App: React.FC = () => {
   const [selectedConv, setSelectedConv] = useState<StoredConversation | null>(null);
   const [rawFrames, setRawFrames] = useState<RawFrameLog[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [isConnected, setIsConnected] = useState(true);
+  const [connection, setConnection] = useState({connected:false, authenticated:false});
+  const [outbox, setOutbox] = useState({durable:false, pending:0});
+  const [checkingStorage, setCheckingStorage] = useState(false);
+  const [storageError, setStorageError] = useState(false);
+  const currentClient = useRef<VibeClient | null>(null);
+
+  const readOutbox = (c:VibeClient) => ({
+    durable:c.storage.outboxDurable, pending:c.storage.pendingOutboxCount,
+  });
 
   const handleAuthSuccess = (c: VibeClient, username: string) => {
+    currentClient.current=c;
     setClient(c);
     setCurrentUser(username);
-
-    c.on('rawFrame', (dir, type, correlationId, size, summary) => {
-      const now = new Date();
-      const timeStr = `${now.toTimeString().split(' ')[0]}.${now.getMilliseconds().toString().padStart(3, '0')}`;
-      const entry: RawFrameLog = {
-        id: Math.random().toString(36).substring(2, 9),
-        time: timeStr,
-        dir,
-        type,
-        correlationId,
-        size,
-        summary,
-      };
-      setRawFrames(prev => [entry, ...prev.slice(0, 400)]);
-    });
-
-    c.on('message', () => {
-      refreshConversations(c);
-    });
-
-    c.on('stateChange', (state) => {
-      setIsConnected(state === 'OPEN');
-    });
-
+    setConnection({connected:c.isTransportOpen, authenticated:c.isSessionAuthenticated});
+    setOutbox(readOutbox(c));
+    setCheckingStorage(false);
+    setStorageError(false);
     refreshConversations(c);
   };
 
@@ -61,6 +50,59 @@ export const App: React.FC = () => {
     if (c) {
       const list = c.storage.getAllConversations();
       setConversations([...list]);
+    }
+  };
+
+  useEffect(() => {
+    if (!client) return;
+    const c=client;
+    const isCurrent=()=>currentClient.current===c;
+    const refreshOutbox=()=>{
+      if (isCurrent())setOutbox(readOutbox(c));
+    };
+    const off=[
+      c.on('rawFrame', (dir,type,correlationId,size,summary)=>{
+        if(!isCurrent())return;
+        const now=new Date();
+        const timeStr=`${now.toTimeString().split(' ')[0]}.${now.getMilliseconds().toString().padStart(3,'0')}`;
+        const entry:RawFrameLog={
+          id:Math.random().toString(36).substring(2,9),time:timeStr,
+          dir,type,correlationId,size,summary,
+        };
+        setRawFrames(prev=>[entry,...prev.slice(0,400)]);
+      }),
+      c.on('message',()=>{if(isCurrent())refreshConversations(c);}),
+      c.on('stateChange',state=>{
+        if(isCurrent())setConnection({connected:state==='OPEN', authenticated:state==='OPEN'&&c.isSessionAuthenticated});
+      }),
+      c.on('authenticated',()=>{
+        if(isCurrent())setConnection({connected:c.isTransportOpen,authenticated:c.isSessionAuthenticated});
+        refreshOutbox();
+      }),
+      c.on('outboxQueued',refreshOutbox),
+      c.on('outboxSettled',refreshOutbox),
+      c.on('outboxDurability',refreshOutbox),
+      c.on('error',code=>{if(code===ClientErrorCode.OUTBOX_STORAGE_UNAVAILABLE)refreshOutbox();}),
+    ];
+    refreshOutbox(); // Catch a receipt between authentication and subscription.
+    setConnection({connected:c.isTransportOpen, authenticated:c.isSessionAuthenticated});
+    return ()=>off.forEach(unsubscribe=>unsubscribe());
+  },[client]);
+
+  const retryStorage=async()=>{
+    const c=client;
+    if(!c || checkingStorage)return;
+    setCheckingStorage(true);
+    setStorageError(false);
+    try{
+      await c.retryOutboxStorage();
+    }catch{
+      if(currentClient.current===c)setStorageError(true);
+    }finally{
+      if(currentClient.current===c){
+        setOutbox(readOutbox(c));
+        setCheckingStorage(false);
+      }
     }
   };
 
@@ -105,21 +147,41 @@ export const App: React.FC = () => {
           <span style={{ color: 'var(--text-secondary)' }}>
             Signed in as <b style={{ color: 'var(--text-primary)' }}>@{currentUser}</b>
           </span>
-          <span style={{ color: isConnected ? 'var(--status-success)' : 'var(--status-warning)', fontWeight: 600 }}>
-            ● {isConnected ? 'Connected' : 'Offline (Local Cache)'}
+          <span style={{ color: connection.connected && connection.authenticated ? 'var(--status-success)' : 'var(--status-warning)', fontWeight: 600 }}>
+            ● {connection.connected ? (connection.authenticated ? 'Connected' : 'Connection open · sign-in required') : 'Offline'}
+          </span>
+          <span role="status" aria-label="Outbox status" style={{color:outbox.durable?'var(--text-secondary)':'var(--status-warning)'}}>
+            {outbox.pending} pending · {outbox.durable ? (outbox.pending ? 'saved on this device' : 'storage available') : 'reload protection unavailable'}
           </span>
         </div>
       </header>
 
       {/* Offline Alert Banner */}
-      {!isConnected && (
+      {(!connection.connected || !connection.authenticated) && (
         <div style={{
           background: 'rgba(245, 158, 11, 0.15)', borderBottom: '1px solid var(--status-warning)',
           padding: '6px 16px', fontSize: 12, color: 'var(--status-warning)',
           display: 'flex', alignItems: 'center', gap: 8
         }}>
           <span>⚡</span>
-          <span>Operating offline from browser cache. Messages queued in outbox will commit upon reconnect.</span>
+          <span>Using the local queue. Pending messages are not confirmed; delivery requires an authenticated connection.</span>
+        </div>
+      )}
+
+      {!outbox.durable && (
+        <div role="alert" aria-label="Outbox reload protection unavailable" style={{
+          background:'rgba(245, 158, 11, 0.15)',borderBottom:'1px solid var(--status-warning)',
+          padding:'8px 16px',fontSize:13,color:'var(--text-primary)',display:'flex',
+          alignItems:'center',justifyContent:'space-between',gap:12,flexWrap:'wrap'
+        }}>
+          <div>
+            <strong>Outbox reload protection unavailable.</strong>{' '}
+            Keep this tab open; some pending messages may be lost if you reload or close it.
+            {storageError && ' Storage could not be checked.'}
+          </div>
+          <button type="button" className="btn-secondary" onClick={retryStorage} disabled={checkingStorage}>
+            {checkingStorage?'Checking storage…':'Retry storage'}
+          </button>
         </div>
       )}
 
