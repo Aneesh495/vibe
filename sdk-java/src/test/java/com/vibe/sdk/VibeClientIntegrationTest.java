@@ -550,6 +550,48 @@ class VibeClientIntegrationTest {
         }
     }
 
+
+    @Test
+    void testSettlementListenerCanAwaitAnotherOnlineSend(@TempDir Path clientDir) throws Exception {
+        var config = VibeClientConfig.builder().host("127.0.0.1").port(tcpPort)
+                .tlsEnabled(false).deviceId("settlement-reentrant").storageDir(clientDir).build();
+        try (VibeClient client = new VibeClient(config)) {
+            client.start().get(5, TimeUnit.SECONDS);
+            var auth = client.register("settlementlistener", "fixture-pass", "Settlement", "", "")
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(client.createConversation(ConversationType.GROUP, "Reentrant receipt",
+                    List.of(auth.userId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+            UUID conv = client.storage().getAllConversations().getFirst().conversationId();
+            var callbackResult = new CompletableFuture<CommandResultPayload>();
+            var secondNotification = new CompletableFuture<UUID>();
+            var calls = new AtomicInteger();
+            client.addListener(new VibeClientListener() {
+                @Override public void onOutboxSettled(VibeClient source, String userId, UUID conversationId) {
+                    if (calls.incrementAndGet() == 1) {
+                        try {
+                            callbackResult.complete(source.sendMessage(conversationId, "from listener", null)
+                                    .get(2, TimeUnit.SECONDS));
+                        } catch (Exception error) {
+                            callbackResult.completeExceptionally(error);
+                        }
+                    } else {
+                        secondNotification.complete(conversationId);
+                    }
+                }
+            });
+            var initial = client.sendMessage(conv, "initial receipt", null).get(5, TimeUnit.SECONDS);
+            assertThat(initial.isSuccess()).isTrue();
+            var nested = callbackResult.get(5, TimeUnit.SECONDS);
+            assertThat(nested.isSuccess()).isTrue();
+            assertThat(nested.assignedSeq()).isGreaterThan(initial.assignedSeq());
+            assertThat(secondNotification.get(5, TimeUnit.SECONDS)).isEqualTo(conv);
+            assertThat(calls.get()).isEqualTo(2);
+            assertThat(client.storage().getPendingOutbox()).isEmpty();
+            assertThat(server.stateMachine().getMessages(conv, 1, 10)).hasSize(2);
+        }
+    }
+
     @Test
     void testAmbiguousHeadBlocksNewOnlineSendUntilReconnect(@TempDir Path clientDir) throws Exception {
         try (ReceiptProxy proxy=new ReceiptProxy(tcpPort,false,true)) {
