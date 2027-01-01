@@ -25,10 +25,13 @@ export const App: React.FC = () => {
   const [selectedConv, setSelectedConv] = useState<StoredConversation | null>(null);
   const [rawFrames, setRawFrames] = useState<RawFrameLog[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [connection, setConnection] = useState({connected:false, authenticated:false});
+  const [connection, setConnection] = useState({connected:false, authenticated:false, canReauthenticate:false});
   const [outbox, setOutbox] = useState({durable:false, pending:0});
   const [checkingStorage, setCheckingStorage] = useState(false);
   const [storageError, setStorageError] = useState(false);
+  const [reauthPassword,setReauthPassword]=useState('');
+  const [reauthBusy,setReauthBusy]=useState(false);
+  const [reauthFailed,setReauthFailed]=useState(false);
   const currentClient = useRef<VibeClient | null>(null);
 
   const readOutbox = (c:VibeClient) => ({
@@ -39,10 +42,11 @@ export const App: React.FC = () => {
     currentClient.current=c;
     setClient(c);
     setCurrentUser(username);
-    setConnection({connected:c.isTransportOpen, authenticated:c.isSessionAuthenticated});
+    setConnection({connected:c.isTransportOpen, authenticated:c.isSessionAuthenticated,canReauthenticate:c.canReauthenticate});
     setOutbox(readOutbox(c));
     setCheckingStorage(false);
     setStorageError(false);
+    setReauthPassword('');setReauthBusy(false);setReauthFailed(false);
     refreshConversations(c);
   };
 
@@ -73,10 +77,14 @@ export const App: React.FC = () => {
       }),
       c.on('message',()=>{if(isCurrent())refreshConversations(c);}),
       c.on('stateChange',state=>{
-        if(isCurrent())setConnection({connected:state==='OPEN', authenticated:state==='OPEN'&&c.isSessionAuthenticated});
+        if(isCurrent())setConnection({connected:state==='OPEN', authenticated:state==='OPEN'&&c.isSessionAuthenticated,canReauthenticate:state==='OPEN'&&c.canReauthenticate});
+      }),
+      c.on('authenticationRequired',()=>{
+        if(isCurrent())setConnection({connected:c.isTransportOpen,authenticated:false,canReauthenticate:c.canReauthenticate});
       }),
       c.on('authenticated',()=>{
-        if(isCurrent())setConnection({connected:c.isTransportOpen,authenticated:c.isSessionAuthenticated});
+        if(isCurrent())setReauthFailed(false);
+        if(isCurrent())setConnection({connected:c.isTransportOpen,authenticated:c.isSessionAuthenticated,canReauthenticate:c.canReauthenticate});
         refreshOutbox();
       }),
       c.on('outboxQueued',refreshOutbox),
@@ -85,7 +93,7 @@ export const App: React.FC = () => {
       c.on('error',code=>{if(code===ClientErrorCode.OUTBOX_STORAGE_UNAVAILABLE)refreshOutbox();}),
     ];
     refreshOutbox(); // Catch a receipt between authentication and subscription.
-    setConnection({connected:c.isTransportOpen, authenticated:c.isSessionAuthenticated});
+    setConnection({connected:c.isTransportOpen, authenticated:c.isSessionAuthenticated,canReauthenticate:c.canReauthenticate});
     return ()=>off.forEach(unsubscribe=>unsubscribe());
   },[client]);
 
@@ -102,6 +110,23 @@ export const App: React.FC = () => {
       if(currentClient.current===c){
         setOutbox(readOutbox(c));
         setCheckingStorage(false);
+      }
+    }
+  };
+
+  const submitReauthentication=async(e:React.FormEvent)=>{
+    e.preventDefault();
+    const c=client,password=reauthPassword;
+    if(!c || reauthBusy || !password)return;
+    setReauthPassword('');
+    setReauthBusy(true);setReauthFailed(false);
+    try{
+      const ok=await c.reauthenticate(password);
+      if(currentClient.current===c)setReauthFailed(!ok);
+    }finally{
+      if(currentClient.current===c){
+        setConnection({connected:c.isTransportOpen,authenticated:c.isSessionAuthenticated,canReauthenticate:c.canReauthenticate});
+        setReauthBusy(false);
       }
     }
   };
@@ -166,6 +191,21 @@ export const App: React.FC = () => {
           <span>⚡</span>
           <span>Using the local queue. Pending messages are not confirmed; delivery requires an authenticated connection.</span>
         </div>
+      )}
+
+      {connection.connected && !connection.authenticated && connection.canReauthenticate && (
+        <form onSubmit={submitReauthentication} aria-label="Resume existing account" style={{
+          padding:'8px 16px',background:'var(--bg-secondary)',display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'
+        }}>
+          <label htmlFor="resume-password">Sign in again as @{currentUser} to resume this queue.</label>
+          <input id="resume-password" type="password" autoComplete="current-password"
+            value={reauthPassword} onChange={e=>setReauthPassword(e.target.value)} required
+            style={{maxWidth:220}} />
+          <button className="btn-primary" type="submit" disabled={reauthBusy || !reauthPassword}>
+            {reauthBusy?'Authenticating…':'Resume session'}
+          </button>
+          {reauthFailed && <span role="alert">Authentication failed. The local queue is unchanged.</span>}
+        </form>
       )}
 
       {!outbox.durable && (
