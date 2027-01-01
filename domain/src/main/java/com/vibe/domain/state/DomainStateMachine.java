@@ -451,7 +451,7 @@ public final class DomainStateMachine {
         }
 
         Message message = messagesById.get(cmd.messageId());
-        if (message == null) {
+        if (message == null || !message.conversationId().equals(cmd.conversationId())) {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Message not found");
         }
 
@@ -471,16 +471,27 @@ public final class DomainStateMachine {
         if (conv == null) {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_CONVERSATION_NOT_FOUND, "Conversation not found");
         }
+        if (!conv.isMember(cmd.callerUserId())) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_NOT_A_MEMBER, "Not a conversation member");
+        }
 
         Message message = messagesById.get(cmd.messageId());
-        if (message == null) {
+        if (message == null || !message.conversationId().equals(cmd.conversationId())) {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Message not found");
         }
 
         long assignedSeq = conv.nextSeq();
         message.removeReaction(cmd.emoji(), cmd.callerUserId());
 
-        return CommandExecutionResult.success(assignedSeq, "OK".getBytes(StandardCharsets.UTF_8));
+        // The removal owns a sequence like the addition and must be
+        // delivered to every member on the same conversation lane.
+        UUID eventId = UUID.nameUUIDFromBytes(("reaction-removed:" + conv.conversationId() + ":" + assignedSeq)
+                .getBytes(StandardCharsets.UTF_8));
+        ReactionRemovedEvent event = new ReactionRemovedEvent(
+                eventId, conv.conversationId(), assignedSeq, cmd.callerUserId(),
+                cmd.timestamp(), message.messageId(), cmd.emoji()
+        );
+        return CommandExecutionResult.success(assignedSeq, "OK".getBytes(StandardCharsets.UTF_8), event);
     }
 
     private CommandExecutionResult handleAcknowledgeReceipt(AcknowledgeReceiptCommand cmd) {

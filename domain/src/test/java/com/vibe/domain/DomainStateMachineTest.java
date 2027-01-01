@@ -253,6 +253,81 @@ class DomainStateMachineTest {
         assertThat(stateMachine.getMessages(second, 1, 20)).isEmpty();
     }
 
+    @Test
+    void foreignReactionAddCannotMutateAnotherConversationOrConsumeSequence() {
+        registerTestUser("reply-user", "user-reply");
+        UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+        createReplyGroup(first); createReplyGroup(second);
+        UUID message = UUID.randomUUID();
+        assertThat(stateMachine.apply(replyCommand("foreign", message, second, null)).isSuccess()).isTrue();
+        var result = stateMachine.apply(new AddReactionCommand(UUID.randomUUID(), 12L,
+                "user-reply", "device", "bad-add", message, first, "👍"));
+        assertThat(result.errorCode()).isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND);
+        assertThat(stateMachine.getConversation(first).currentSeq()).isZero();
+        assertThat(stateMachine.getConversation(second).currentSeq()).isEqualTo(1);
+        assertThat(stateMachine.getMessages(second, 1, 20).get(0).reactions()).isEmpty();
+    }
+
+    @Test
+    void foreignReactionRemoveCannotMutateAnotherConversation() {
+        registerTestUser("reply-user", "user-reply");
+        UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+        createReplyGroup(first); createReplyGroup(second);
+        UUID message = UUID.randomUUID();
+        stateMachine.apply(replyCommand("foreign", message, second, null));
+        assertThat(stateMachine.apply(new AddReactionCommand(UUID.randomUUID(), 12L,
+                "user-reply", "device", "valid-add", message, second, "👍")).isSuccess()).isTrue();
+        var result = stateMachine.apply(new RemoveReactionCommand(UUID.randomUUID(), 13L,
+                "user-reply", "device", "bad-remove", message, first, "👍"));
+        assertThat(result.errorCode()).isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND);
+        assertThat(stateMachine.getConversation(first).currentSeq()).isZero();
+        assertThat(stateMachine.getConversation(second).currentSeq()).isEqualTo(2);
+        assertThat(stateMachine.getMessages(second, 1, 20).get(0).reactions().get("👍"))
+                .containsExactly("user-reply");
+    }
+
+    @Test
+    void nonMemberCannotConsumeReactionRemovalSequence() {
+        registerTestUser("reply-user", "user-reply");
+        registerTestUser("outsider", "user-outsider");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        createReplyGroup(conv);
+        stateMachine.apply(replyCommand("parent", message, conv, null));
+        var result = stateMachine.apply(new RemoveReactionCommand(UUID.randomUUID(), 12L,
+                "user-outsider", "device", "outsider-remove", message, conv, "👍"));
+        assertThat(result.errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER);
+        assertThat(stateMachine.getConversation(conv).currentSeq()).isEqualTo(1);
+    }
+
+    @Test
+    void reactionRemovalEmitsCanonicalEventOnceAndAdvancesSequenceOnce() {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        createReplyGroup(conv);
+        stateMachine.apply(replyCommand("parent", message, conv, null));
+        var add = stateMachine.apply(new AddReactionCommand(UUID.randomUUID(), 12L,
+                "user-reply", "device", "valid-add", message, conv, "👍"));
+        assertThat(add.assignedSeq()).isEqualTo(2);
+        var command = new RemoveReactionCommand(UUID.randomUUID(), 13L,
+                "user-reply", "device", "valid-remove", message, conv, "👍");
+        var remove = stateMachine.apply(command);
+        assertThat(remove.assignedSeq()).isEqualTo(3);
+        assertThat(remove.event()).isNotNull();
+        assertThat(remove.event().eventType()).isEqualTo(
+                com.vibe.protocol.payload.ConversationEventPayload.EVENT_REACTION_REMOVED);
+        assertThat(remove.event().conversationId()).isEqualTo(conv);
+        assertThat(remove.event().senderUserId()).isEqualTo("user-reply");
+        var body = remove.event().encodePayload();
+        assertThat(com.vibe.protocol.payload.PayloadCodecUtil.readUUID(body)).isEqualTo(message);
+        assertThat(com.vibe.protocol.payload.PayloadCodecUtil.readString(body)).isEqualTo("👍");
+        assertThat(body.hasRemaining()).isFalse();
+        var replay = stateMachine.apply(command);
+        assertThat(replay.assignedSeq()).isEqualTo(3);
+        assertThat(replay.event()).isNull();
+        assertThat(stateMachine.getMessages(conv, 1, 20).get(0).reactions()).isEmpty();
+        assertThat(stateMachine.apply(replyCommand("next", UUID.randomUUID(), conv, null)).assignedSeq()).isEqualTo(4);
+    }
+
     private void createReplyGroup(UUID conv) {
         assertThat(stateMachine.apply(new CreateConversationCommand(
                 UUID.randomUUID(), 10L, "user-reply", "device", "create-" + conv,
