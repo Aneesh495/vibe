@@ -229,6 +229,17 @@ public final class DesktopState implements VibeClientListener {
     }
 
     @Override
+    public void onOutboxSettled(VibeClient source, String userId, UUID conversationId) {
+        SwingUtilities.invokeLater(() -> {
+            // The callback may have been queued before logout or a client swap.
+            if (client != source || !Objects.equals(userId, source.authenticatedUserId())) return;
+            refreshConversations();
+            if (selectedConversation != null && selectedConversation.conversationId().equals(conversationId))
+                refreshMessagesForSelected();
+        });
+    }
+
+    @Override
     public void onError(String errorCode, String errorMessage) {
         appendFrameLog("RX <-", "ERROR", 0, 0, errorCode + ": " + errorMessage);
     }

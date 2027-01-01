@@ -16,6 +16,9 @@ public interface VibeClientListener {
 
     default void onMessageReceived(ConversationEventPayload event) {}
 
+    /** Invoked once after a terminal local outbox transaction commits. */
+    default void onOutboxSettled(VibeClient source, String userId, UUID conversationId) {}
+
     default void onReactionReceived(UUID conversationId, UUID messageId, String emoji, String userId) {}
 
     default void onReadReceipt(UUID conversationId, String userId, long readSeq) {}

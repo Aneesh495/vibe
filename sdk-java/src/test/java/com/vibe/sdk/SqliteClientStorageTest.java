@@ -347,4 +347,32 @@ class SqliteClientStorageTest {
                     .singleElement().satisfies(row -> assertThat(row.seqNumber()).isEqualTo(11));
         }
     }
+
+    @Test
+    void settlementSignalRequiresNewCommittedTerminalTransaction(@TempDir Path directory) throws Exception {
+        UUID conv = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        var send = new SendMessageCommand(UUID.randomUUID(), now, "u-fixture", "device",
+                "settlement-signal", UUID.randomUUID(), conv, "queued", null);
+        var item = outbox(send);
+        try (var db = new SqliteClientStorage(directory, "settlement-signal")) {
+            db.saveConversation(new StoredConversation(conv, ConversationType.GROUP, "fixture", now, 0, 0));
+            db.persistPendingMessage(pending(send), item);
+            assertThat(db.settleQueuedMessage(item, CommandResultPayload.failure(
+                    ErrorCode.DURABILITY_TIMEOUT.code(), new byte[0]))).isFalse();
+            var success = CommandResultPayload.success(7, now, send.messageId().toString()
+                    .getBytes(StandardCharsets.UTF_8));
+            try (var jdbc = DriverManager.getConnection("jdbc:sqlite:" + db.databasePath().toAbsolutePath());
+                 var stmt = jdbc.createStatement()) {
+                stmt.execute("CREATE TRIGGER refuse_settlement BEFORE DELETE ON outbox "
+                        + "BEGIN SELECT RAISE(ABORT, 'settlement rollback'); END");
+                assertThatThrownBy(() -> db.settleQueuedMessage(item, success)).isInstanceOf(SQLException.class);
+                assertThat(db.getPendingOutbox()).hasSize(1);
+                stmt.execute("DROP TRIGGER refuse_settlement");
+            }
+            assertThat(db.settleQueuedMessage(item, success)).isTrue();
+            assertThat(db.settleQueuedMessage(item, success)).isFalse();
+            assertThat(db.getPendingOutbox()).isEmpty();
+        }
+    }
 }

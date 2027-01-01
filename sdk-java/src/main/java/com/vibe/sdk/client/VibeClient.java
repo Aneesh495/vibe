@@ -571,7 +571,7 @@ public final class VibeClient implements AutoCloseable {
                 }
                 CommandResultPayload result = CommandResultPayload.decode(resFrame.payload().duplicate());
                 try {
-                    active.storage().resolveQueuedMessage(item, result);
+                    resolveOutboxResult(active, item, result);
                 } catch (SQLException e) {
                     // The server result remains authoritative. A failed local
                     // transaction keeps the exact command queued for reconciliation.
@@ -875,6 +875,21 @@ public final class VibeClient implements AutoCloseable {
             }
         } catch (Exception e) {
             log.error("Failed to handle attachment chunk: {}", e.getMessage(), e);
+        }
+    }
+
+    void resolveOutboxResult(LocalSession expected, OutboxItem item, CommandResultPayload result)
+            throws SQLException {
+        if (!expected.storage().settleQueuedMessage(item, result)) return;
+        // A late receipt may settle its original database, but must never
+        // refresh a different account or a superseding local session.
+        for (VibeClientListener listener : listeners) {
+            if (session != expected) return;
+            try {
+                listener.onOutboxSettled(this, expected.userId(), item.conversationId());
+            } catch (RuntimeException error) {
+                log.warn("Listener failed after local outbox commit", error);
+            }
         }
     }
 

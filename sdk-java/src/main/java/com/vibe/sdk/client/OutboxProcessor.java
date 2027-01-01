@@ -97,7 +97,7 @@ public final class OutboxProcessor implements AutoCloseable {
                             CommandResultPayload resPayload = CommandResultPayload.decode(resp.payload().duplicate());
                             if (resPayload.isOutcomeUncertain()) {
                                 if (item.commandType() == CommandType.SEND_MESSAGE) {
-                                    storage.resolveQueuedMessage(item, resPayload);
+                                    client.resolveOutboxResult(expected, item, resPayload);
                                 }
                                 storage.incrementOutboxRetry(item.clientMessageId());
                                 log.warn("Outbox item {} has an uncertain durability result; retry on reconnection",
@@ -105,7 +105,7 @@ public final class OutboxProcessor implements AutoCloseable {
                                 return; // Never spin on an unresolved command in this drain.
                             }
                             if (item.commandType() == CommandType.SEND_MESSAGE) {
-                                storage.resolveQueuedMessage(item, resPayload);
+                                client.resolveOutboxResult(expected, item, resPayload);
                             } else {
                                 storage.removeOutbox(item.clientMessageId());
                             }
