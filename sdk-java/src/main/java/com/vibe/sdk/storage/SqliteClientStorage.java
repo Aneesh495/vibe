@@ -388,11 +388,19 @@ public final class SqliteClientStorage implements AutoCloseable {
      * its assigned sequence, even if the conversation event never arrives.
      */
     public synchronized void resolveQueuedMessage(OutboxItem item, CommandResultPayload result) throws SQLException {
+        settleQueuedMessage(item, result);
+    }
+
+    /**
+     * Reports a newly committed terminal local settlement. An uncertain or
+     * previously consumed result produces no notification-worthy transition.
+     */
+    public synchronized boolean settleQueuedMessage(OutboxItem item, CommandResultPayload result) throws SQLException {
         if (result.isOutcomeUncertain()) {
             // A timeout is not a terminal rejection. Check the same immutable
             // identity but preserve the row and command for reconciliation.
             isCurrentQueuedMessage(item);
-            return;
+            return false;
         }
         SendMessageCommand send = decodeSend(item);
         long assigned = result.isSuccess() ? result.assignedSeq() : 0L;
@@ -400,11 +408,12 @@ public final class SqliteClientStorage implements AutoCloseable {
                 send.messageId().toString().getBytes(StandardCharsets.UTF_8)))) {
             throw new SQLException("Successful receipt lacks matching message identity or assigned sequence");
         }
-        resolveQueuedMessage(item, result.isSuccess(), assigned);
+        return resolveQueuedMessage(item, result.isSuccess(), assigned);
     }
 
-    private void resolveQueuedMessage(OutboxItem item, boolean accepted, long assignedSeq) throws SQLException {
+    private boolean resolveQueuedMessage(OutboxItem item, boolean accepted, long assignedSeq) throws SQLException {
         SendMessageCommand send = decodeSend(item);
+        boolean[] settled = {false};
         transaction(() -> {
             var existing = outboxById(item.clientMessageId());
             if (existing.isEmpty()) return;
@@ -436,7 +445,10 @@ public final class SqliteClientStorage implements AutoCloseable {
                         ? MessageDeliveryStatus.COMMITTED : MessageDeliveryStatus.FAILED);
             }
             removeOutbox(item.clientMessageId());
+            settled[0] = true;
         });
+        // transaction() returned only after the local commit.
+        return settled[0];
     }
 
 

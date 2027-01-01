@@ -138,3 +138,17 @@ the original successful receipt, not create another server message. This
 tests client behavior when an outcome is uncertain, not a real durability
 failure or replicated crash atomicity. Automatic retries of other error
 classes and recovery without reconnection are separate concerns.
+
+### Local settlement notifications
+
+A terminal result produces a settlement notification only after the atomic
+SQLite transaction has committed and consumed a previously outstanding
+command. A timeout, duplicate receipt, or failed transaction does not
+produce that notification. The SDK retains the original immutable session
+for storage and only notifies listeners while that session remains current.
+The desktop refreshes on the Swing event thread, rechecking the source
+client and authenticated account before touching its current models.
+Conversation event delivery and receipt settlement are independent signals:
+a held response fixture suppresses fanout, displays a durable pending row,
+and then releases the actual server receipt. The selected desktop row
+must advance to the assigned committed sequence without a manual reload.
