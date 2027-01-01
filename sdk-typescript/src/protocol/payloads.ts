@@ -199,7 +199,7 @@ export interface ConversationEventPayload {
 }
 
 export function decodeConversationEvent(bytes: Uint8Array): ConversationEventPayload {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const view = new DataView(new Uint8Array(bytes).buffer);
   let offset = 0;
   const { value: conversationId, nextOffset: o1 } = BufferUtil.readUUID(view, offset);
   const seqNumber = view.getBigInt64(o1, false);
@@ -210,8 +210,20 @@ export function decodeConversationEvent(bytes: Uint8Array): ConversationEventPay
   const { value: senderUserId, nextOffset: o3 } = BufferUtil.readString(view, offset);
   const timestamp = view.getBigInt64(o3, false);
   offset = o3 + 8;
-  const { value: payload } = BufferUtil.readBytes(view, offset);
+  const { value: payload, nextOffset } = BufferUtil.readBytes(view, offset);
+  if (nextOffset !== view.byteLength) throw new Error('Invalid conversation event length');
   return { conversationId, seqNumber, eventId, eventType, senderUserId, timestamp, payload };
+}
+
+// Java reaction bodies contain only a target UUID and a UTF-8 string.
+export function decodeReactionBody(bytes: Uint8Array): {messageId: string; emoji: string} {
+  const view = new DataView(new Uint8Array(bytes).buffer);
+  const messageId = BufferUtil.readUUID(view, 0).value;
+  const length = view.getUint16(16, false);
+  if (!length || length + 18 !== view.byteLength) throw new Error('Invalid reaction body length');
+  const emoji = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true})
+    .decode(new Uint8Array(view.buffer, 18, length));
+  return {messageId, emoji};
 }
 
 // Inner MESSAGE_SENT event body, matching the Java domain event codec.

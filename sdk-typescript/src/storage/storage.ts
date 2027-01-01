@@ -101,6 +101,9 @@ async function withRealmLock<T>(name: string, operation: () => T | Promise<T>): 
 }
 
 export class VibeClientStorage {
+  // Version each user's individual reaction, including removal tombstones.
+  // The map is scoped to this account's in-memory message cache.
+  private reactionVersions = new Map<string, {seq: bigint; present: boolean}>();
   private conversations = new Map<string, StoredConversation>();
   private messages = new Map<string, StoredMessage[]>();
   private outbox: OutboxItem[] = [];
@@ -360,7 +363,8 @@ export class VibeClientStorage {
            msg.status === MessageDeliveryStatus.COMMITTED)) return;
       if (existing.status === MessageDeliveryStatus.READ &&
           msg.status === MessageDeliveryStatus.DELIVERED) return;
-      list[idx] = msg;
+      list[idx] = msg.reactions === undefined && existing.reactions !== undefined
+        ? {...msg, reactions: existing.reactions} : msg;
       if (existing.seqNumber !== msg.seqNumber) {
         list.sort((a, b) => a.seqNumber < b.seqNumber ? -1 : a.seqNumber > b.seqNumber ? 1 : 0);
       }
@@ -370,6 +374,28 @@ export class VibeClientStorage {
       list.sort((a, b) => a.seqNumber < b.seqNumber ? -1 : a.seqNumber > b.seqNumber ? 1 : 0);
     }
     this.messages.set(msg.conversationId, list);
+  }
+
+  public applyReaction(conversationId: string, messageId: string, emoji: string,
+      userId: string, seq: bigint, present: boolean): boolean {
+    const list = this.messages.get(conversationId);
+    if (!list || !emoji || !userId) return false;
+    const index = list.findIndex(m => m.messageId === messageId);
+    if (index < 0) return false;
+    const message = list[index];
+    if (message.seqNumber <= 0n || seq <= message.seqNumber) return false;
+    const key = JSON.stringify([conversationId, messageId, emoji, userId]);
+    const previous = this.reactionVersions.get(key);
+    if (previous && seq < previous.seq) return true; // known old event
+    if (previous && seq === previous.seq) return previous.present === present;
+    this.reactionVersions.set(key, {seq, present});
+    // Map ownership prevents arbitrary emoji keys from accessing an object prototype.
+    const reactions = new Map(Object.entries(message.reactions ?? {}));
+    const users = new Set(reactions.get(emoji) ?? []);
+    if (present) users.add(userId); else users.delete(userId);
+    if (users.size) reactions.set(emoji, [...users]); else reactions.delete(emoji);
+    list[index] = {...message, reactions: Object.fromEntries(reactions)};
+    return true;
   }
 
   public getMessages(conversationId: string): StoredMessage[] { return this.messages.get(conversationId) || []; }

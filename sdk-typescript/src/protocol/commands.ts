@@ -150,6 +150,14 @@ export interface AddReactionArgs {
 }
 
 export function encodeAddReactionCommand(args: AddReactionArgs): Uint8Array {
+  return encodeReactionCommand(args, CommandType.ADD_REACTION);
+}
+
+export function encodeRemoveReactionCommand(args: AddReactionArgs): Uint8Array {
+  return encodeReactionCommand(args, CommandType.REMOVE_REACTION);
+}
+
+function encodeReactionCommand(args: AddReactionArgs, type: CommandType.ADD_REACTION | CommandType.REMOVE_REACTION): Uint8Array {
   const size = 2 + 16 + 8
     + BufferUtil.stringByteLength(args.callerUserId)
     + BufferUtil.stringByteLength(args.callerDeviceId)
@@ -161,7 +169,7 @@ export function encodeAddReactionCommand(args: AddReactionArgs): Uint8Array {
   const buf = new ArrayBuffer(size);
   const view = new DataView(buf);
   let offset = 0;
-  view.setUint16(offset, CommandType.ADD_REACTION, false);
+  view.setUint16(offset, type, false);
   offset += 2;
   offset = BufferUtil.writeUUID(view, offset, args.commandId);
   view.setBigInt64(offset, args.timestamp, false);
@@ -169,8 +177,9 @@ export function encodeAddReactionCommand(args: AddReactionArgs): Uint8Array {
   offset = BufferUtil.writeString(view, offset, args.callerUserId);
   offset = BufferUtil.writeString(view, offset, args.callerDeviceId);
   offset = BufferUtil.writeString(view, offset, args.clientMessageId);
-  offset = BufferUtil.writeUUID(view, offset, args.conversationId);
+  // Native Java command codecs put the target message before its conversation.
   offset = BufferUtil.writeUUID(view, offset, args.messageId);
+  offset = BufferUtil.writeUUID(view, offset, args.conversationId);
   offset = BufferUtil.writeString(view, offset, args.emoji);
   return new Uint8Array(buf);
 }

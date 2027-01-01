@@ -10,6 +10,7 @@ import {
   decodeCommandResult,
   decodeConversationEvent,
   decodeMessageSentBody,
+  decodeReactionBody,
   decodeError,
   encodeAcknowledge,
   encodeAuthenticate,
@@ -23,6 +24,7 @@ import {
   encodeRegisterUserCommand,
   encodeSendMessageCommand,
   encodeAddReactionCommand,
+  encodeRemoveReactionCommand,
 } from '../protocol/commands.js';
 import { ClientErrorCode, CommandType, ConversationType, ErrorCode, EventType, FrameType, MessageDeliveryStatus } from '../protocol/types.js';
 import { VibeClientStorage, decodeQueuedSend } from '../storage/storage.js';
@@ -46,7 +48,7 @@ export type VibeEventMap = {
   outboxQueued: (conversationId: string) => void;
   outboxSettled: (conversationId: string) => void;
   outboxDurability: (durable: boolean, pending: number) => void;
-  reaction: (convId: string, msgId: string, emoji: string, userId: string) => void;
+  reaction: (convId: string, msgId: string, emoji: string, userId: string, present: boolean) => void;
   typing: (convId: string, userId: string, typing: boolean) => void;
   error: (code: number, message: string) => void;
   rawFrame: (dir: 'TX' | 'RX', type: string, correlationId: string, size: number, summary: string) => void;
@@ -515,6 +517,59 @@ export class VibeClient {
     return messageId;
   }
 
+  public addReaction(conversationId: string, messageId: string, emoji: string): Promise<void> {
+    return this.setReaction(conversationId, messageId, emoji, true);
+  }
+
+  public removeReaction(conversationId: string, messageId: string, emoji: string): Promise<void> {
+    return this.setReaction(conversationId, messageId, emoji, false);
+  }
+
+  private async setReaction(conversationId: string, messageId: string, emoji: string, present: boolean): Promise<void> {
+    this.ensureAuth();
+    if (!this.authReady || !this.transport.isOpen()) throw new Error('Reaction requires an authenticated live connection');
+    const owner = this.authenticatedUserId!;
+    const storage = this.activeStorage;
+    const generation = this.authGeneration;
+    const validUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const encoded = new TextEncoder().encode(emoji);
+    if (!validUuid.test(conversationId) || !validUuid.test(messageId) ||
+        !encoded.length || encoded.length > 65535 ||
+        new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(encoded) !== emoji) {
+      throw new Error('Invalid reaction target or emoji');
+    }
+    conversationId = conversationId.toLowerCase();
+    messageId = messageId.toLowerCase();
+    const target = storage.getMessages(conversationId).find(m => m.messageId === messageId);
+    if (!target || target.seqNumber <= 0n) throw new Error('Reaction target is not committed in this conversation');
+    const clientMessageId = `r-${this.randomUUID()}`;
+    const type = present ? CommandType.ADD_REACTION : CommandType.REMOVE_REACTION;
+    const args = {commandId: this.randomUUID(), timestamp: BigInt(Date.now()), callerUserId: owner,
+      callerDeviceId: this.config.deviceId, clientMessageId, conversationId, messageId, emoji};
+    const body = present ? encodeAddReactionCommand(args) : encodeRemoveReactionCommand(args);
+    const cid = this.nextCorrelationId();
+    const request = Frame.create(FrameType.COMMAND, cid,
+      encodeCommand({commandType: type, clientMessageId, conversationId, body}));
+    const response = await this.send(request, cid);
+    if (generation !== this.authGeneration || storage !== this.activeStorage ||
+        owner !== this.authenticatedUserId || !this.authReady || !this.transport.isOpen()) {
+      throw new Error('Reaction authentication scope changed');
+    }
+    if (response.header.type !== FrameType.COMMAND_RESULT || response.header.correlationId !== cid) {
+      throw new Error('Reaction receipt not confirmed');
+    }
+    const ack = decodeCommandResult(response.payload);
+    if (response.payload.length !== 23 + ack.payload.length || ack.status !== 0 ||
+        ack.errorCode !== 0 || ack.assignedSeq <= target.seqNumber ||
+        ack.payload.length !== 2 || ack.payload[0] !== 79 || ack.payload[1] !== 75) {
+      throw new Error('Reaction receipt not confirmed');
+    }
+    if (!storage.applyReaction(conversationId, messageId, emoji, owner, ack.assignedSeq, present)) {
+      throw new Error('Reaction receipt conflicts with local delivery state');
+    }
+    this.emit('reaction', conversationId, messageId, emoji, owner, present);
+  }
+
   public subscribe(conversationId: string, lastSeq = 0n): void {
     const cid = this.nextCorrelationId();
     const payload = encodeSubscribe({
@@ -550,7 +605,8 @@ export class VibeClient {
     switch (frame.header.type) {
       case FrameType.CONVERSATION_EVENT: {
         if (!this.authReady) break;
-        const event = decodeConversationEvent(frame.payload);
+        let event: ConversationEventPayload;
+        try { event = decodeConversationEvent(frame.payload); } catch { break; }
         if (event.eventType === EventType.MESSAGE_SENT) {
           // The durable event identity and original message identity are
           // distinct. The inner UUID reconciles the optimistic message row.
@@ -585,6 +641,17 @@ export class VibeClient {
           this.transport.send(Frame.create(FrameType.ACKNOWLEDGE, ackCid, ackPayload));
 
           this.emit('message', event, content);
+        } else if (event.eventType === EventType.REACTION_ADDED || event.eventType === EventType.REACTION_REMOVED) {
+          let body: ReturnType<typeof decodeReactionBody>;
+          try { body = decodeReactionBody(event.payload); } catch { break; }
+          const present = event.eventType === EventType.REACTION_ADDED;
+          if (!this.storage.applyReaction(event.conversationId, body.messageId, body.emoji,
+              event.senderUserId, event.seqNumber, present)) break;
+          this.transport.send(Frame.create(FrameType.ACKNOWLEDGE, this.nextCorrelationId(), encodeAcknowledge({
+            conversationId: event.conversationId, ackType: 0x01, upToSeq: event.seqNumber,
+            ackTimestamp: BigInt(Date.now()),
+          })));
+          this.emit('reaction', event.conversationId, body.messageId, body.emoji, event.senderUserId, present);
         }
         break;
       }

@@ -1073,6 +1073,8 @@ test('live reaction events update scoped known parents and retain removal tombst
   reactionParent(h.sdk.storage);
   const receive = (h.sdk as unknown as {handleIncomingFrame(f: Frame): void}).handleIncomingFrame;
   const row = () => h.sdk.storage.getMessages(conversation)[0];
+  const acks: Frame[] = [];
+  Object.assign(h.transport, {send(frame: Frame) {acks.push(frame); return true;}});
   receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 20n));
   assert.deepEqual(row().reactions?.[reactionEmoji], ['bob']);
   receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 20n));
@@ -1081,10 +1083,112 @@ test('live reaction events update scoped known parents and retain removal tombst
   receive.call(h.sdk, reactionFrame(EventType.REACTION_REMOVED, 22n, 'bob'));
   receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 20n));
   assert.deepEqual(row().reactions?.[reactionEmoji], ['alice']);
+  reactionParent(h.sdk.storage); // message replay cannot erase live reaction state
+  assert.deepEqual(row().reactions?.[reactionEmoji], ['alice']);
+  const beforeInvalid = acks.length;
   receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 100n, 'bob',
     reactionMessage, conversation, true));
   assert.deepEqual(row().reactions?.[reactionEmoji], ['alice']);
   receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 101n, 'bob', reactionMessage,
     '00000000-0000-4000-8000-000000000004'));
   assert.deepEqual(row().reactions?.[reactionEmoji], ['alice']);
+  assert.equal(acks.length, beforeInvalid);
+  assert.equal(beforeInvalid, 5);
+});
+
+
+function checkReactionCommand(frame: Frame, type: CommandType) {
+  const v = new DataView(frame.payload.buffer, frame.payload.byteOffset, frame.payload.byteLength);
+  assert.equal(v.getUint16(0, false), type);
+  const id = BufferUtil.readString(v, 2);
+  const conv = BufferUtil.readUUID(v, id.nextOffset);
+  assert.equal(conv.value, conversation);
+  const inner = BufferUtil.readBytes(v, conv.nextOffset);
+  assert.equal(inner.nextOffset, frame.payload.length);
+  const body = new DataView(inner.value.buffer);
+  assert.equal(body.getUint16(0, false), type);
+  let at = 26;
+  for (const wanted of ['alice', 'synthetic-device', id.value]) {
+    const value = BufferUtil.readString(body, at);
+    assert.equal(value.value, wanted); at = value.nextOffset;
+  }
+  assert.equal(BufferUtil.readUUID(body, at).value, reactionMessage);
+  assert.equal(BufferUtil.readUUID(body, at + 16).value, conversation);
+  assert.equal(BufferUtil.readString(body, at + 32).value, reactionEmoji);
+  assert.equal(BufferUtil.readString(body, at + 32).nextOffset, body.byteLength);
+  return id.value;
+}
+
+test('reaction commands require exact successful receipt and never overwrite newer delivery', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  reactionParent(h.sdk.storage);
+  let finish!: (f: Frame) => void;
+  h.setReply(() => new Promise(resolve => { finish = resolve; }));
+  const adding = h.sdk.addReaction(conversation, reactionMessage, reactionEmoji);
+  await tick();
+  const first = h.commands[0];
+  const firstId = checkReactionCommand(first, CommandType.ADD_REACTION);
+  assert.equal(h.sdk.storage.getMessages(conversation)[0].reactions, undefined);
+  const receive = (h.sdk as unknown as {handleIncomingFrame(f: Frame): void}).handleIncomingFrame;
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_REMOVED, 22n, 'alice'));
+  finish(result(first.header.correlationId, 0, 21n, 0, new TextEncoder().encode('OK')));
+  await adding;
+  assert.equal(h.sdk.storage.getMessages(conversation)[0].reactions?.[reactionEmoji], undefined);
+  const addingAgain = h.sdk.addReaction(conversation, reactionMessage, reactionEmoji);
+  await tick();
+  const second = h.commands[1];
+  assert.notEqual(checkReactionCommand(second, CommandType.ADD_REACTION), firstId);
+  finish(result(second.header.correlationId, 0, 23n, 0, new TextEncoder().encode('OK')));
+  await addingAgain;
+  assert.deepEqual(h.sdk.storage.getMessages(conversation)[0].reactions?.[reactionEmoji], ['alice']);
+  const removing = h.sdk.removeReaction(conversation, reactionMessage, reactionEmoji);
+  await tick();
+  const third = h.commands[2];
+  checkReactionCommand(third, CommandType.REMOVE_REACTION);
+  finish(result(third.header.correlationId, 0, 24n, 0, new TextEncoder().encode('OK')));
+  await removing;
+  assert.equal(h.sdk.storage.getMessages(conversation)[0].reactions?.[reactionEmoji], undefined);
+});
+
+test('reaction rejection, malformed result and changed authentication scope cannot mutate rows', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  reactionParent(h.sdk.storage);
+  const alice = h.sdk.storage;
+  for (const reply of [
+    (f: Frame) => result(f.header.correlationId, 1, -1n, ErrorCode.DOMAIN_NOT_A_MEMBER),
+    (f: Frame) => result(f.header.correlationId, 0, 11n, 0, new TextEncoder().encode('WRONG')),
+    (f: Frame) => result(f.header.correlationId + 1n, 0, 11n, 0, new TextEncoder().encode('OK')),
+    (f: Frame) => result(f.header.correlationId, 0, 10n, 0, new TextEncoder().encode('OK')),
+  ]) {
+    h.setReply(async f => reply(f));
+    await assert.rejects(h.sdk.addReaction(conversation, reactionMessage, reactionEmoji));
+    assert.equal(alice.getMessages(conversation)[0].reactions, undefined);
+  }
+  h.transport.open = false;
+  await assert.rejects(h.sdk.addReaction(conversation, reactionMessage, reactionEmoji));
+  h.transport.open = true;
+  let finish!: (f: Frame) => void;
+  h.setReply(() => new Promise(resolve => { finish = resolve; }));
+  const late = h.sdk.addReaction(conversation, reactionMessage, reactionEmoji);
+  await tick();
+  const last = h.commands.at(-1)!;
+  h.setUser('bob');
+  await h.sdk.login('bob', 'synthetic');
+  finish(result(last.header.correlationId, 0, 30n, 0, new TextEncoder().encode('OK')));
+  await assert.rejects(late);
+  assert.equal(alice.getMessages(conversation)[0].reactions, undefined);
+  assert.deepEqual(h.sdk.storage.getMessages(conversation), []);
+});
+
+test('reaction object keys are isolated and conflicting equal versions cannot change state', () => {
+  const storage = new VibeClientStorage();
+  reactionParent(storage);
+  assert.equal(storage.applyReaction(conversation, reactionMessage, '__proto__', 'alice', 12n, true), true);
+  assert.deepEqual(storage.getMessages(conversation)[0].reactions?.['__proto__'], ['alice']);
+  assert.equal(storage.applyReaction(conversation, reactionMessage, '__proto__', 'alice', 12n, false), false);
+  assert.deepEqual(storage.getMessages(conversation)[0].reactions?.['__proto__'], ['alice']);
 });
