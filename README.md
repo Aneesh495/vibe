@@ -154,11 +154,35 @@ make dev
 ```
 Open `http://localhost:9001` in your browser to inspect real-time connection mailboxes, state machine indices, and live traffic graphs.
 
-### Run Consensus Demo Cluster
+### Run the desktop client
+In one terminal launch a local standalone server with `make dev`. In another:
 ```bash
-# Launch a 3-node Apache Ratis consensus cluster and open Desktop Client
 make demo
 ```
+This launches the Swing desktop client, not an automatic cluster. Connect to
+the running server in the client. See the [replication runbook](docs/ratis-replication-runbook.md)
+for separately configured consensus nodes.
+
+### Verify Java distribution archives
+
+```bash
+make package-java
+```
+
+The target builds `server/build/distributions/server-2.0.0.tar` and
+`desktop/build/distributions/desktop-2.0.0.tar`, then independently rebuilds
+both and compares their SHA-256 hashes. It extracts each into an isolated
+temporary directory, launches the packaged standalone server and desktop
+headless entry point, and uses the extracted SDK libraries to register,
+create a conversation and verify an authoritative stored message receipt.
+The resulting `build/java-distributions-manifest.json` records the tested
+source commit and archive digests. JDK 21 and Python 3.12+ are required for
+this verification; the extracted applications need JDK 21 and the desktop
+requires a graphical environment for interactive use.
+
+This verifies the extracted local standalone route, not a full clustered
+installation or GUI rendering. The earlier server preview remains a
+historical release; its archive does not represent later client work.
 
 ### Run Benchmarks & Generate Raw Evidence
 ```bash

@@ -63,7 +63,9 @@ curl http://localhost:9001/api/v1/cluster
 ./gradlew :storage-ratis:test --tests "com.vibe.storage.ratis.RatisReplicationInvariantsAcceptanceTest"
 ```
 
-### Launch Standalone 3-Node Cluster Demo
-```bash
-make demo
-```
+### Launch desktop against a configured cluster
+
+Configure each server separately with its own node identity, ports, data
+directory and peer list. The `make demo` target launches the desktop
+client only; it does not provision, start or verify a three-node cluster.
+Use the above native multi-node acceptance test to exercise failover.

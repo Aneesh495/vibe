@@ -15,6 +15,14 @@ jobs:
           distribution: temurin
           java-version: '21'
       - run: make verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vibe-java-distributions-${{ github.sha }}
+          path: |
+            server/build/distributions/server-2.0.0.tar
+            desktop/build/distributions/desktop-2.0.0.tar
+            build/java-distributions-manifest.json
+          if-no-files-found: error
       - run: make clean && git diff --exit-code -- reports/
   web:
     runs-on: ubuntu-24.04
@@ -39,3 +47,74 @@ jobs:
           npx playwright install chromium --only-shell
           node --test tests/live-thread.test.mjs
         working-directory: web
+
+  release-offline-preview:
+    # One reviewed release, not a release on every maintenance push.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'Build and verify reproducible server and desktop distributions')
+    needs: [verify, web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vibe-java-distributions-${{ github.sha }}
+          path: release-input
+      - name: Check exact source and archive digests
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, shutil
+          from pathlib import Path
+          root = Path("release-input")
+          manifest = json.loads((root / "build/java-distributions-manifest.json").read_text())
+          assert manifest["format"] == "vibe-java-distributions-v1"
+          assert manifest["source_commit"] == os.environ["GITHUB_SHA"]
+          assert manifest["version"] == "2.0.0"
+          expected = {"server/build/distributions/server-2.0.0.tar",
+                      "desktop/build/distributions/desktop-2.0.0.tar"}
+          assert {row["path"] for row in manifest["artifacts"]} == expected
+          assert len(manifest["artifacts"]) == 2
+          out = Path("release-assets")
+          out.mkdir()
+          checksums = []
+          for row in manifest["artifacts"]:
+              artifact = root / row["path"]
+              with artifact.open("rb") as data:
+                  digest = hashlib.file_digest(data, "sha256").hexdigest()
+              assert digest == row["sha256"] and artifact.stat().st_size == row["bytes"]
+              shutil.copyfile(artifact, out / artifact.name)
+              checksums.append(f"{digest}  {artifact.name}")
+          (out / "SHA256SUMS").write_text("\n".join(checksums) + "\n")
+          shutil.copyfile(root / "build/java-distributions-manifest.json", out / "manifest.json")
+          PY
+      - name: Publish immutable offline messaging preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          tag=v2.0.0-offline-preview
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace assets or retarget its tag."
+            exit 1
+          fi
+          ref_count=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq 'length')
+          if [ "$ref_count" = 0 ]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          tag_target=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object.sha')
+          tag_type=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object.type')
+          test "$tag_type" = commit && test "$tag_target" = "$GITHUB_SHA"
+          printf "Java server and Swing desktop archives built from verified commit %s.\n\n" "$GITHUB_SHA" > release-notes.md
+          cat >> release-notes.md <<'EOF'
+          Requires JDK 21. Extract each archive and start the server with
+          `server-2.0.0/bin/server --mode=standalone --tcp-port=9000 --ws-port=9001 --storage-dir=./vibe-data`.
+          Start `desktop-2.0.0/bin/desktop` separately in a graphical environment.
+          The extracted desktop SDK completed an authenticated message receipt against the extracted standalone server;
+          the archives were rebuilt independently with matching SHA-256 digests.
+          Native Java and browser suites passed before publication. No clustered installation, GUI rendering
+          test or general exactly-once guarantee is claimed. Verify the files with `sha256sum -c SHA256SUMS`.
+          EOF
+          gh release create "$tag" --repo "$GH_REPO" --verify-tag --prerelease \
+            --title "Vibe 2.0.0 offline messaging preview" --notes-file release-notes.md release-assets/*
