@@ -557,9 +557,9 @@ test('SDK announces the optimistic row before any transport receipt', async () =
   await h.sdk.login('alice','synthetic');
   const queued: Array<[string,string | undefined,number]> = [];
   const settled: string[] = [];
-  h.sdk.on('outboxQueued' as never, ((scope: string) => {
+  h.sdk.on('outboxQueued', (scope: string) => {
     queued.push([scope,h.sdk.storage.getMessages(scope)[0]?.status,h.sdk.storage.getPendingOutbox().length]);
-  }) as never);
+  });
   h.sdk.on('outboxSettled', scope=>{settled.push(scope);});
   let finish!: (frame:Frame)=>void;
   h.setReply(()=>new Promise(resolve=>{finish=resolve;}));

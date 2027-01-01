@@ -39,6 +39,7 @@ export type VibeEventMap = {
   stateChange: (state: string) => void;
   authenticated: (userId: string, token: string) => void;
   message: (event: ConversationEventPayload, content: string) => void;
+  outboxQueued: (conversationId: string) => void;
   outboxSettled: (conversationId: string) => void;
   reaction: (convId: string, msgId: string, emoji: string, userId: string) => void;
   typing: (convId: string, userId: string, typing: boolean) => void;
@@ -322,6 +323,10 @@ export class VibeClient {
     });
 
     const storage = this.activeStorage;
+    const generation = this.authGeneration;
+    const owner = this.authenticatedUserId;
+    const sameScope = () => generation === this.authGeneration &&
+      storage === this.activeStorage && owner === this.authenticatedUserId;
     const durable = storage.enqueueOutbox({
       clientMessageId: clientMsgId,
       commandType: CommandType.SEND_MESSAGE,
@@ -339,8 +344,9 @@ export class VibeClient {
       timestamp: Date.now(),
       status: MessageDeliveryStatus.PENDING_OUTBOX,
     });
-    this.reportOutboxDurability(durable);
-    if (this.authReady && this.transport.isOpen()) await this.drainOutbox();
+    if (sameScope()) this.emit('outboxQueued', conversationId);
+    if (sameScope()) this.reportOutboxDurability(durable);
+    if (sameScope() && this.authReady && this.transport.isOpen()) await this.drainOutbox();
     return messageId;
   }
 

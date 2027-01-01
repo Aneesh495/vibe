@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
 import { MessageDeliveryStatus, StoredConversation, StoredMessage, VibeClient } from '@vibe/sdk';
 
 interface ChatThreadProps {
@@ -34,6 +34,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const scope = useRef({client, conversationId: conversation?.conversationId, currentUserId});
+  useLayoutEffect(() => {
+    scope.current = {client, conversationId: conversation?.conversationId, currentUserId};
+    setSending(false);
+  }, [client, conversation?.conversationId, currentUserId]);
 
   const loadMessages = () => {
     if (conversation) {
@@ -51,7 +56,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     setTimeout(() => {
       bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
     }, 50);
-  }, [conversation?.conversationId]);
+  }, [client, conversation?.conversationId, currentUserId]);
 
   useEffect(() => {
     const conversationId = conversation?.conversationId;
@@ -60,8 +65,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       if (scope === conversationId) setMessages([...client.storage.getMessages(conversationId)]);
     };
     const offMessage = client.on('message', event => refresh(event.conversationId));
+    const offQueued = client.on('outboxQueued', refresh);
     const offReceipt = client.on('outboxSettled', refresh);
-    return () => { offMessage(); offReceipt(); };
+    return () => { offMessage(); offQueued(); offReceipt(); };
   }, [client, conversation?.conversationId, currentUserId]);
 
   const handleSend = async (e?: React.FormEvent) => {
@@ -69,19 +75,24 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     if ((!input.trim() && !stagedAttachment) || !conversation || sending) return;
 
     const text = input.trim();
+    const expectedScope = scope.current;
     setInput('');
     setSending(true);
 
     try {
       await client.sendMessage(conversation.conversationId, text);
-      loadMessages();
-      setStagedReply(null);
-      setStagedAttachment(null);
+      if (scope.current === expectedScope) {
+        loadMessages();
+        setStagedReply(null);
+        setStagedAttachment(null);
+      }
     } catch (err: any) {
       console.error('Failed to send:', err);
     } finally {
-      setSending(false);
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+      if (scope.current === expectedScope) {
+        setSending(false);
+        bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }
     }
   };
 
