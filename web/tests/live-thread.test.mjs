@@ -318,8 +318,9 @@ test('unsupported staged metadata cannot silently submit a partial text message'
     await page.getByRole('alert',{name:'Message not queued'}).waitFor();
     assert.equal(await composer.inputValue(),'text with metadata');
     assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),0);
-    await page.getByRole('button',{name:'✕',exact:true}).click();
+    await page.getByRole('button',{name:'Remove staged reply',exact:true}).click();
     await page.locator('input[type=file]').setInputFiles({name:'fixture.txt',mimeType:'text/plain',buffer:Buffer.from('fixture')});
+    await page.getByText('fixture.txt',{exact:true}).waitFor();
     await composer.press('Enter');
     await page.getByRole('alert',{name:'Message not queued'}).waitFor();
     assert.equal(await composer.inputValue(),'text with metadata');

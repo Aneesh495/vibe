@@ -405,6 +405,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             </span>
             <button
               onClick={() => setStagedReply(null)}
+              aria-label="Remove staged reply"
               style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 13 }}
             >
               ✕
@@ -424,6 +425,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             </span>
             <button
               onClick={() => setStagedAttachment(null)}
+              aria-label="Remove staged attachment"
               style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 13 }}
             >
               ✕
