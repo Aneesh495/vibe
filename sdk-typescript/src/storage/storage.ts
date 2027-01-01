@@ -75,11 +75,29 @@ export function decodeQueuedSend(item: OutboxItem, ownerId?: string): QueuedSend
   return { callerUserId: caller.value, messageId: msg.value, conversationId: conv.value, content: content.value };
 }
 
+// In Node (including SDK tests), independent instances share one JS realm.
+// Browser contexts must use the browser's actual origin-scoped Web Locks.
+const realmOutboxLocks = new Map<string, Promise<void>>();
+async function withRealmLock<T>(name: string, operation: () => T | Promise<T>): Promise<T> {
+  const before = realmOutboxLocks.get(name) ?? Promise.resolve();
+  let unlock!: () => void;
+  const gate = new Promise<void>(resolve => { unlock = resolve; });
+  const tail = before.then(() => gate);
+  realmOutboxLocks.set(name, tail);
+  await before;
+  try { return await operation(); }
+  finally {
+    unlock();
+    if (realmOutboxLocks.get(name) === tail) realmOutboxLocks.delete(name);
+  }
+}
+
 export class VibeClientStorage {
   private conversations = new Map<string, StoredConversation>();
   private messages = new Map<string, StoredMessage[]>();
   private outbox: OutboxItem[] = [];
   private durable = false;
+  private suppressOutboxPersistence = false;
   // Record identities known to exist in the last successful localStorage
   // image; a failed save must not erase that knowledge.
   private persistedIds = new Set<string>();
@@ -91,6 +109,100 @@ export class VibeClientStorage {
   }
 
   public get outboxDurable(): boolean { return this.durable; }
+
+  private get sharedPersistenceAvailable(): boolean {
+    return this.storagePrefix !== null &&
+      (typeof window === 'undefined' || typeof globalThis.navigator?.locks?.request === 'function');
+  }
+
+  // All cooperating browser SDKs use the same namespace-specific lock.
+  // A browser without Web Locks must not write shared durable state. Node
+  // instances use a realm-local mutex, not a cross-process durability claim.
+  private async withOutboxLock<T>(kind: 'mutation' | 'drain',
+      operation: (locked: boolean) => T | Promise<T>): Promise<T> {
+    if (!this.sharedPersistenceAvailable) return operation(false);
+    const name = `vibe:${this.storagePrefix}:outbox:${kind}`;
+    const locks = globalThis.navigator?.locks;
+    if (locks) {
+      let entered = false;
+      try {
+        return await locks.request(name, () => { entered = true; return operation(true); });
+      } catch (error) {
+        if (entered) throw error;
+        return operation(false);
+      }
+    }
+    return withRealmLock(name, () => operation(true));
+  }
+
+  public async withSharedDrain<T>(operation: () => T | Promise<T>): Promise<T> {
+    return this.withOutboxLock('drain', locked => {
+      if (!locked && this.sharedPersistenceAvailable) throw new Error('Shared drain lock unavailable');
+      return operation();
+    });
+  }
+
+  private withPersistence<T>(allowed: boolean, operation: () => T): T {
+    const before = this.suppressOutboxPersistence;
+    this.suppressOutboxPersistence = before || !allowed;
+    try { return operation(); }
+    finally { this.suppressOutboxPersistence = before; }
+  }
+
+  // The lock protects read/modify/write of the whole legacy image. Keep
+  // local-only items after a failed save; a stale persisted item removed by
+  // another context must not be added back.
+  private refreshOutbox(): boolean {
+    const before = this.outbox;
+    const persisted = this.persistedIds;
+    const memoryOnly = before.filter(item => !persisted.has(item.clientMessageId));
+    this.outbox = [];
+    this.persistedIds = new Set();
+    if (!this.loadOutbox()) {
+      this.outbox = before;
+      this.persistedIds = persisted;
+      this.durable = false;
+      return false;
+    }
+    for (const item of memoryOnly) {
+      if (!this.outbox.some(current => current.clientMessageId === item.clientMessageId)) {
+        this.outbox.push(item);
+        this.durable = false;
+      }
+    }
+    return true;
+  }
+
+  public async refreshSharedOutbox(): Promise<boolean> {
+    return this.withOutboxLock('mutation', locked => locked && this.refreshOutbox());
+  }
+
+  public async enqueueSharedOutbox(item: OutboxItem): Promise<boolean> {
+    return this.withOutboxLock('mutation', locked => {
+      const fresh = locked && this.refreshOutbox();
+      return this.withPersistence(fresh, () => this.enqueueOutbox(item));
+    });
+  }
+
+  public async nextSharedOutboxAttempt(): Promise<{item: OutboxItem | null; durable: boolean}> {
+    return this.withOutboxLock('mutation', locked => {
+      const fresh = locked && this.refreshOutbox();
+      // A durable stale image cannot authorize another dispatch when the
+      // shared snapshot cannot be read. Memory-only records remain usable.
+      if (!fresh && this.persistedIds.size) return {item: null, durable: false};
+      const item = this.getPendingOutbox()[0] ?? null;
+      if (!item) return {item, durable: this.durable};
+      const durable = this.withPersistence(fresh, () => this.noteOutboxAttempt(item.clientMessageId));
+      return {item, durable};
+    });
+  }
+
+  public async settleSharedOutbox(clientMessageId: string): Promise<{removed: boolean; durable: boolean}> {
+    return this.withOutboxLock('mutation', locked => {
+      const fresh = locked && this.refreshOutbox();
+      return this.withPersistence(fresh, () => this.settleOutbox(clientMessageId));
+    });
+  }
 
   private loadConversations(): void {
     if (this.storagePrefix === null) return;
@@ -120,14 +232,14 @@ export class VibeClientStorage {
     } catch { /* The conversation cache is optional. */ }
   }
 
-  private loadOutbox(): void {
-    if (this.storagePrefix === null) return;
+  private loadOutbox(): boolean {
+    if (!this.sharedPersistenceAvailable || this.storagePrefix === null) return false;
     try {
-      if (typeof localStorage === 'undefined') return;
+      if (typeof localStorage === 'undefined') return false;
       const raw = localStorage.getItem(`${this.storagePrefix}outbox-v1`);
-      if (raw && raw.length > MAX_OUTBOX_JSON) return;
+      if (raw && raw.length > MAX_OUTBOX_JSON) return false;
       const parsed = raw ? JSON.parse(raw) : [];
-      if (!Array.isArray(parsed)) return;
+      if (!Array.isArray(parsed)) return false;
       const seen = new Set<string>();
       let invalid = false;
       for (const record of parsed) {
@@ -163,8 +275,10 @@ export class VibeClientStorage {
         } catch { invalid = true; }
       }
       this.durable = !invalid;
+      return true;
     } catch {
       this.durable = false;
+      return false;
     }
   }
 
@@ -179,7 +293,8 @@ export class VibeClientStorage {
 
   private saveOutbox(): boolean {
     this.durable = false;
-    if (this.storagePrefix === null) return false;
+    if (this.suppressOutboxPersistence || !this.sharedPersistenceAvailable ||
+        this.storagePrefix === null || this.outbox.length > MAX_OUTBOX_ITEMS) return false;
     try {
       if (typeof localStorage === 'undefined') return false;
       const key = `${this.storagePrefix}outbox-v1`;

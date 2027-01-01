@@ -103,3 +103,44 @@ test('direct SDK send shows pending before transport receipt and cannot clobber 
     await server.close();
   }
 });
+
+test('separate Chromium tabs share durable outbox mutations through real Web Locks', async () => {
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try {
+    await server.listen();
+    const {port}=server.httpServer.address();
+    const url='http://127.0.0.1:'+port+'/tests/shared-outbox.html';
+    browser=await chromium.launch();
+    const context=await browser.newContext();
+    const a=await context.newPage(), b=await context.newPage();
+    await Promise.all([a.goto(url),b.goto(url)]);
+    await Promise.all([a.waitForFunction(()=>typeof window.fixtureSharedEnqueue==='function'),
+      b.waitForFunction(()=>typeof window.fixtureSharedEnqueue==='function')]);
+    assert.equal(await a.evaluate(()=>isSecureContext&&typeof navigator.locks.request==='function'),true);
+    assert.deepEqual(await Promise.all([a.evaluate(()=>window.fixtureSharedEnqueue('first')),
+      b.evaluate(()=>window.fixtureSharedEnqueue('second'))]),[true,true]);
+    assert.deepEqual((await a.evaluate(()=>window.fixtureSharedPending())).sort(),['first','second']);
+    assert.deepEqual(await a.evaluate(()=>window.fixtureSharedSettle('first')),{removed:true,durable:true});
+    assert.equal(await b.evaluate(()=>window.fixtureSharedEnqueue('third')),true);
+    assert.deepEqual((await b.evaluate(()=>window.fixtureSharedPending())).sort(),['second','third']);
+
+    await a.evaluate(()=>window.fixtureDrainStart());
+    await a.waitForFunction(()=>window.fixtureDrainActive());
+    await b.evaluate(()=>window.fixtureDrainStart());
+    // Query the browser lock state instead of relying on sleep timing.
+    await b.waitForFunction(async()=> (await navigator.locks.query()).pending.some(x=>x.name.endsWith(':outbox:drain')));
+    assert.equal(await b.evaluate(()=>window.fixtureDrainActive()),false);
+    await a.evaluate(()=>window.fixtureDrainRelease());
+    await b.waitForFunction(()=>window.fixtureDrainActive());
+    await b.evaluate(()=>window.fixtureDrainRelease());
+    await b.waitForFunction(()=>!window.fixtureDrainActive());
+
+    const unsupported=await b.evaluate(()=>window.fixtureWithoutLocks());
+    assert.deepEqual(unsupported,{durable:false,ids:['memory-only']});
+    assert.deepEqual((await a.evaluate(()=>window.fixtureSharedPending())).sort(),['second','third']);
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+});
