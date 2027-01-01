@@ -3,7 +3,7 @@ import { VibeClientStorage, type OutboxItem, CommandType, encodeCommand,
 
 const prefix = 'vibe-shared-browser-fixture:';
 const storage = new VibeClientStorage(prefix, 'reader');
-const conversation = '00000000-0000-4000-8000-000000000002';
+const conversationId = '00000000-0000-4000-8000-000000000002';
 let active = false;
 let release: (()=>void) | undefined;
 
@@ -12,9 +12,9 @@ function item(id: string): OutboxItem {
     commandId: crypto.randomUUID(), timestamp: 9n,
     callerUserId: 'reader', callerDeviceId: 'fixture-device', clientMessageId: id,
     messageId: crypto.randomUUID(),
-    conversationId: conversation, content: id,
+    conversationId, content: id,
   });
-  return {clientMessageId:id, commandType:CommandType.SEND_MESSAGE, conversationId:conversation,
+  return {clientMessageId:id, commandType:CommandType.SEND_MESSAGE, conversationId,
     payload:encodeCommand({commandType:CommandType.SEND_MESSAGE,clientMessageId:id,conversationId,body}),
     createdAt:123,retryCount:0};
 }
