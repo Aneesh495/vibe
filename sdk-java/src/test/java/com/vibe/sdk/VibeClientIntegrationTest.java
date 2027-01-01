@@ -208,7 +208,7 @@ class VibeClientIntegrationTest {
             while (client.isConnected() && System.nanoTime() < end) {
                 Thread.sleep(10);
             }
-            assertThat(client.isConnected()).isFalse();
+            assertThat(client.isConnected()).as("server shutdown must close the actual peer socket").isFalse();
             assertThat(client.isAuthenticated()).isFalse();
             var accepted = client.sendMessage(conv, "offline fixture", null).get(5, TimeUnit.SECONDS);
             assertThat(accepted.isSuccess()).isTrue();

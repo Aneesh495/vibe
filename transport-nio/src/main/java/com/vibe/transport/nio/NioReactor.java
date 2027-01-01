@@ -187,6 +187,15 @@ public final class NioReactor implements Runnable {
                 }
             }
         }
+
+        // Closing a Selector only cancels keys; it does not close registered
+        // channels. Finish already accepted mailbox work and close every
+        // connection before the transport reports stopped.
+        drainMailbox();
+        for (NioConnection connection : registeredConnections.values()) {
+            connection.close();
+        }
+        registeredConnections.clear();
     }
 
     private void drainMailbox() {

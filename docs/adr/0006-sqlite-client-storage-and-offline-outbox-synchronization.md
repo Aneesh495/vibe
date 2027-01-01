@@ -102,3 +102,10 @@ rejected login. Offline persistence is checked by reopening the exact account
 database, with logout refusing another enqueue. These tests do not establish
 encrypted storage, cross-process single-owner delivery, loss of a real server
 ACK with restart recovery, or complete exactly-once guarantees.
+
+A transport stop must close physical channels, not merely the selector.
+The reactor now finishes accepted mailbox tasks and closes registered
+connections when its loop terminates; a connection close action whose
+reactor refuses further tasks releases the socket directly. The offline
+integration test shuts down the real loopback server and waits for the
+client's peer connection to close before attempting local enqueue.
