@@ -50,6 +50,11 @@ public final class VibeClient implements AutoCloseable {
     private final OutboxProcessor outboxProcessor;
 
     private final List<VibeClientListener> listeners = new CopyOnWriteArrayList<>();
+    private final ExecutorService settlementNotifications = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "vibe-outbox-notifications");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ConcurrentMap<Long, CompletableFuture<Frame>> pendingRequests = new ConcurrentHashMap<>();
     private final ConcurrentMap<UUID, CompletableFuture<Path>> activeDownloads = new ConcurrentHashMap<>();
     private final ConcurrentMap<UUID, AttachmentProgressListener> downloadListeners = new ConcurrentHashMap<>();
@@ -865,15 +870,29 @@ public final class VibeClient implements AutoCloseable {
     void resolveOutboxResult(LocalSession expected, OutboxItem item, CommandResultPayload result)
             throws SQLException {
         if (!expected.storage().settleQueuedMessage(item, result)) return;
-        // A late receipt may settle its original database, but must never
-        // refresh a different account or a superseding local session.
-        for (VibeClientListener listener : listeners) {
-            if (session != expected) return;
-            try {
-                listener.onOutboxSettled(this, expected.userId(), item.conversationId());
-            } catch (RuntimeException error) {
-                log.warn("Listener failed after local outbox commit", error);
-            }
+        // Do not invoke application code on the ordered delivery worker:
+        // a listener may submit a new message and await its receipt.
+        if (session != expected) return;
+        List<VibeClientListener> recipients = List.copyOf(listeners);
+        if (recipients.isEmpty()) return;
+        try {
+            settlementNotifications.execute(() -> {
+                for (VibeClientListener listener : recipients) {
+                    // A late receipt may settle its original database, but
+                    // cannot notify a different account or superseding session.
+                    if (session != expected) return;
+                    if (!listeners.contains(listener)) continue;
+                    try {
+                        listener.onOutboxSettled(this, expected.userId(), item.conversationId());
+                    } catch (RuntimeException error) {
+                        log.warn("Listener failed after local outbox commit", error);
+                    }
+                }
+            });
+        } catch (RejectedExecutionException closed) {
+            // Closing the client discards pending notifications, not the
+            // successful SQLite transaction or its authoritative result.
+            if (session == expected) log.warn("Outbox notification executor unavailable", closed);
         }
     }
 
@@ -1025,6 +1044,7 @@ public final class VibeClient implements AutoCloseable {
         // Do not hold the session monitor while stopping transport workers.
         scheduler.shutdownNow();
         outboxProcessor.close();
+        settlementNotifications.shutdownNow();
         if (owner != null) owner.close();
         transport.close();
         for (SqliteClientStorage storage : stores) {
