@@ -43,6 +43,7 @@ export interface QueuedSend {
   messageId: string;
   conversationId: string;
   content: string;
+  replyToMessageId?: string;
 }
 
 // Validate the exact supported SEND_MESSAGE envelope and body before replay.
@@ -68,11 +69,18 @@ export function decodeQueuedSend(item: OutboxItem, ownerId?: string): QueuedSend
   const content = BufferUtil.readString(bv, innerConv.nextOffset);
   if (!caller.value || (ownerId !== undefined && caller.value !== ownerId) ||
       innerId.value !== item.clientMessageId || innerConv.value !== conv.value ||
-      content.nextOffset + 2 !== body.value.length ||
-      bv.getUint8(content.nextOffset) !== 0 || bv.getUint8(content.nextOffset + 1) !== 0) {
+      content.nextOffset + 2 > body.value.length ||
+      bv.getUint8(content.nextOffset) !== 0) {
     throw new Error('Queued body mismatch');
   }
-  return { callerUserId: caller.value, messageId: msg.value, conversationId: conv.value, content: content.value };
+  const flag = bv.getUint8(content.nextOffset + 1);
+  const end = content.nextOffset + 2;
+  if ((flag !== 0 && flag !== 1) || end + (flag === 1 ? 16 : 0) !== body.value.length) {
+    throw new Error('Invalid queued reply identifier');
+  }
+  const reply = flag === 1 ? BufferUtil.readUUID(bv, end).value : undefined;
+  return { callerUserId: caller.value, messageId: msg.value, conversationId: conv.value, content: content.value,
+    ...(reply === undefined ? {} : {replyToMessageId: reply}) };
 }
 
 // In Node (including SDK tests), independent instances share one JS realm.
@@ -285,6 +293,7 @@ export class VibeClientStorage {
             senderId: message.callerUserId,
             seqNumber: 0n,
             content: message.content,
+            ...(message.replyToMessageId === undefined ? {} : {replyToMessageId: message.replyToMessageId}),
             timestamp: item.createdAt,
             status: MessageDeliveryStatus.PENDING_OUTBOX,
           });

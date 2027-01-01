@@ -9,6 +9,7 @@ import {
   decodeAuthResult,
   decodeCommandResult,
   decodeConversationEvent,
+  decodeMessageSentBody,
   decodeError,
   encodeAcknowledge,
   encodeAuthenticate,
@@ -456,11 +457,12 @@ export class VibeClient {
   }
 
   public async sendMessage(conversationId: string, content: string,
-      options: {waitForDrain?: boolean} = {}): Promise<string> {
+      options: {waitForDrain?: boolean; replyToMessageId?: string} = {}): Promise<string> {
     this.ensureAuth();
     const messageId = this.randomUUID();
     const clientMsgId = `m-${this.randomUUID()}`;
     const createdAt = Date.now();
+    const replyToMessageId = options.replyToMessageId?.toLowerCase();
 
     const cmdBody = encodeSendMessageCommand({
       commandId: this.randomUUID(),
@@ -471,6 +473,7 @@ export class VibeClient {
       messageId,
       conversationId,
       content,
+      replyToMessageId,
     });
 
     const cmdPayload = encodeCommand({
@@ -499,6 +502,7 @@ export class VibeClient {
       senderId: owner!,
       seqNumber: 0n,
       content,
+      ...(replyToMessageId === undefined ? {} : {replyToMessageId}),
       timestamp: createdAt,
       status: MessageDeliveryStatus.PENDING_OUTBOX,
     });
@@ -550,17 +554,22 @@ export class VibeClient {
         if (event.eventType === EventType.MESSAGE_SENT) {
           // The durable event identity and original message identity are
           // distinct. The inner UUID reconciles the optimistic message row.
-          const view = new DataView(event.payload.buffer, event.payload.byteOffset, event.payload.byteLength);
-          const messageId = BufferUtil.readUUID(view, 0);
-          const clientMessageId = BufferUtil.readString(view, messageId.nextOffset);
-          const { value: content } = BufferUtil.readString(view, clientMessageId.nextOffset);
+          let body: ReturnType<typeof decodeMessageSentBody>;
+          try { body = decodeMessageSentBody(event.payload); }
+          catch { break; } // Malformed events must not advance delivery ACKs.
+          const { messageId, content, replyToMessageId } = body;
+          const existing = this.storage.getMessages(event.conversationId).find(row => row.messageId === messageId);
+          if (existing && (existing.senderId !== event.senderUserId || existing.content !== content ||
+              existing.replyToMessageId !== replyToMessageId ||
+              (existing.seqNumber !== 0n && existing.seqNumber !== event.seqNumber))) break;
 
           this.storage.saveMessage({
-            messageId: messageId.value,
+            messageId,
             conversationId: event.conversationId,
             senderId: event.senderUserId,
             seqNumber: event.seqNumber,
             content,
+            ...(replyToMessageId === undefined ? {} : {replyToMessageId}),
             timestamp: Number(event.timestamp),
             status: MessageDeliveryStatus.DELIVERED,
           });
@@ -669,7 +678,7 @@ export class VibeClient {
         const existing = storage.getMessages(message.conversationId)
           .find(row => row.messageId === message.messageId);
         if (existing && (existing.senderId !== message.callerUserId ||
-            existing.content !== message.content ||
+            existing.content !== message.content || existing.replyToMessageId !== message.replyToMessageId ||
             (accepted && existing.seqNumber !== 0n && existing.seqNumber !== ack.assignedSeq))) return;
         const settlement = await storage.settleSharedOutbox(item.clientMessageId);
         if (!current()) return;
@@ -690,6 +699,7 @@ export class VibeClient {
             senderId: message.callerUserId,
             seqNumber: accepted ? ack.assignedSeq : 0n,
             content: message.content,
+            ...(message.replyToMessageId === undefined ? {} : {replyToMessageId: message.replyToMessageId}),
             timestamp: item.createdAt,
             status: accepted ? MessageDeliveryStatus.COMMITTED : MessageDeliveryStatus.FAILED,
           });

@@ -101,9 +101,14 @@ export interface SendMessageArgs {
   messageId: string;
   conversationId: string;
   content: string;
+  replyToMessageId?: string;
 }
 
 export function encodeSendMessageCommand(args: SendMessageArgs): Uint8Array {
+  const reply = args.replyToMessageId;
+  if (reply !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(reply)) {
+    throw new Error('Invalid reply message identifier');
+  }
   const size = 2 + 16 + 8
     + BufferUtil.stringByteLength(args.callerUserId)
     + BufferUtil.stringByteLength(args.callerDeviceId)
@@ -111,7 +116,7 @@ export function encodeSendMessageCommand(args: SendMessageArgs): Uint8Array {
     + 16
     + 16
     + BufferUtil.stringByteLength(args.content)
-    + 2; // hasAttachment and hasReplyTo flags (0)
+    + 2 + (reply === undefined ? 0 : 16); // attachment and reply flags
 
   const buf = new ArrayBuffer(size);
   const view = new DataView(buf);
@@ -128,7 +133,8 @@ export function encodeSendMessageCommand(args: SendMessageArgs): Uint8Array {
   offset = BufferUtil.writeUUID(view, offset, args.conversationId);
   offset = BufferUtil.writeString(view, offset, args.content);
   view.setUint8(offset++, 0); // no attachment
-  view.setUint8(offset, 0); // no reply target
+  view.setUint8(offset++, reply === undefined ? 0 : 1);
+  if (reply !== undefined) BufferUtil.writeUUID(view, offset, reply);
   return new Uint8Array(buf);
 }
 

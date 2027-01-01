@@ -214,6 +214,46 @@ export function decodeConversationEvent(bytes: Uint8Array): ConversationEventPay
   return { conversationId, seqNumber, eventId, eventType, senderUserId, timestamp, payload };
 }
 
+// Inner MESSAGE_SENT event body, matching the Java domain event codec.
+export interface MessageSentBody {
+  messageId: string;
+  clientMessageId: string;
+  content: string;
+  replyToMessageId?: string;
+}
+
+export function decodeMessageSentBody(bytes: Uint8Array): MessageSentBody {
+  // Copy into a bounded buffer; length reads cannot escape this event.
+  const view = new DataView(new Uint8Array(bytes).buffer);
+  const message = BufferUtil.readUUID(view, 0);
+  const client = BufferUtil.readString(view, message.nextOffset);
+  const content = BufferUtil.readString(view, client.nextOffset);
+  let at = content.nextOffset;
+  const attachment = view.getUint8(at++);
+  if (attachment === 1) {
+    const id = BufferUtil.readUUID(view, at);
+    const name = BufferUtil.readString(view, id.nextOffset);
+    const mime = BufferUtil.readString(view, name.nextOffset);
+    at = mime.nextOffset;
+    const size = view.getBigInt64(at, false);
+    view.getUint32(at + 8, false);
+    const completed = view.getUint8(at + 12);
+    if (size < 0n || (completed !== 0 && completed !== 1)) throw new Error('Invalid attachment metadata');
+    at += 13;
+  } else if (attachment !== 0) throw new Error('Invalid attachment flag');
+  // Older Java events omitted the final reply flag; the attachment flag
+  // is always present. Current events must contain the complete UUID.
+  if (at === view.byteLength) {
+    return {messageId: message.value, clientMessageId: client.value, content: content.value};
+  }
+  const reply = view.getUint8(at++);
+  if ((reply !== 0 && reply !== 1) || at + (reply === 1 ? 16 : 0) !== view.byteLength) {
+    throw new Error('Invalid reply flag or length');
+  }
+  return {messageId: message.value, clientMessageId: client.value, content: content.value,
+    ...(reply === 1 ? {replyToMessageId: BufferUtil.readUUID(view, at).value} : {})};
+}
+
 // 0x0A ACKNOWLEDGE
 export interface AcknowledgePayload {
   conversationId: string;
