@@ -142,6 +142,7 @@ project(":desktop") {
         "implementation"(project(":domain"))
         "implementation"(project(":protocol"))
         "implementation"("ch.qos.logback:logback-classic:1.5.16")
+        "testImplementation"(project(":server"))
     }
 }
 
