@@ -69,6 +69,28 @@ public final class DomainStateMachine {
         IdempotencyTracker.CheckResult check = idempotencyTracker.check(key, command.contentHash());
         if (check.status() == IdempotencyTracker.Status.IDEMPOTENT_REPLAY) {
             IdempotencyRecord rec = check.record();
+            // The historical content hash does not include the reply target.
+            // Recover the original committed UUID from the durable receipt.
+            // A retried caller may regenerate its proposed UUID: the server
+            // contract still returns the original, never replaces it.
+            if (command instanceof SendMessageCommand send) {
+                Message existing = null;
+                try {
+                    UUID committedId = UUID.fromString(new String(rec.resultPayload(), StandardCharsets.UTF_8));
+                    existing = messagesById.get(committedId);
+                } catch (IllegalArgumentException ignored) {
+                    // A missing or non-message receipt cannot establish identity.
+                }
+                if (existing == null ||
+                        !existing.conversationId().equals(send.conversationId()) ||
+                        !existing.senderUserId().equals(send.callerUserId()) ||
+                        !existing.clientMessageId().equals(send.clientMessageId()) ||
+                        existing.seq() != rec.assignedSeq() ||
+                        !Objects.equals(existing.replyToMessageId(), send.replyToMessageId())) {
+                    return CommandExecutionResult.failure(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT,
+                            "Message retry does not match the committed identity");
+                }
+            }
             log.debug("Idempotent replay detected for key: {}", key);
             return CommandExecutionResult.success(rec.assignedSeq(), rec.resultPayload(), null);
         } else if (check.status() == IdempotencyTracker.Status.CONFLICT) {
@@ -316,6 +338,20 @@ public final class DomainStateMachine {
                     return CommandExecutionResult.failure(ErrorCode.DOMAIN_USER_BLOCKED, "Communication blocked");
                 }
             }
+        }
+
+        // References are scoped to this conversation. A missing and a
+        // foreign parent return the same error, without leaking its location.
+        if (cmd.replyToMessageId() != null) {
+            Message parent = messagesById.get(cmd.replyToMessageId());
+            if (parent == null || !parent.conversationId().equals(cmd.conversationId())) {
+                return CommandExecutionResult.failure(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Reply target not found");
+            }
+        }
+        // Fresh commands cannot overwrite the authoritative UUID index.
+        // Exact retries were handled above without allocating a new sequence.
+        if (messagesById.containsKey(cmd.messageId())) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT, "Message ID already exists");
         }
 
         // Strictly monotonic sequence assignment within this conversation lane
