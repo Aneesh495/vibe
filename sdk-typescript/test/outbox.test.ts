@@ -572,3 +572,44 @@ test('SDK announces the optimistic row before any transport receipt', async () =
   assert.deepEqual(settled,[conversation]);
   assert.equal(h.sdk.storage.getMessages(conversation)[0].seqNumber,43n);
 });
+
+test('an uncertain browser head blocks new sends until a fresh authenticated generation', async () => {
+  for (const failure of ['timeout', 'malformed receipt', 'durable removal'] as const) {
+    const local = installStorage();
+    const h = harness('alice');
+    await h.sdk.login('alice', 'synthetic');
+    h.setReply(async frame => {
+      if (failure === 'timeout') throw new Error('request timed out');
+      if (failure === 'malformed receipt') return success(frame, 0n);
+      local.failRemoval = true;
+      return success(frame, 71n);
+    });
+    const first = await h.sdk.sendMessage(conversation, 'uncertain head');
+    const head = h.sdk.storage.getPendingOutbox()[0];
+    assert.ok(head, failure);
+    assert.equal(h.commands.length, 1, failure);
+    local.failRemoval = false;
+    h.setReply(async frame => success(frame, commandMessage(frame).messageId === first ? 71n : 72n));
+    const second = await h.sdk.sendMessage(conversation, 'later tail');
+    const pending = h.sdk.storage.getPendingOutbox();
+    assert.equal(h.commands.length, 1, failure + ': must not retry in the same authentication');
+    assert.equal(pending.length, 2, failure);
+    assert.deepEqual(pending[0].payload, head.payload);
+    assert.equal(decodeQueuedSend(pending[1], 'alice').messageId, second);
+    const reopened = harness('alice');
+    reopened.transport.open = false;
+    await reopened.sdk.login('alice', 'synthetic');
+    assert.deepEqual(reopened.sdk.storage.getPendingOutbox().map(x => x.payload), pending.map(x => x.payload));
+    await h.sdk.login('alice', 'synthetic');
+    await tick();
+    assert.deepEqual(h.commands.map(f => f.payload), [head.payload, head.payload, pending[1].payload]);
+    assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
+    assert.deepEqual(h.sdk.storage.getMessages(conversation).map(x => [x.messageId, x.seqNumber]),
+      [[first, 71n], [second, 72n]]);
+    // Draining is not disabled forever: an ordinary third message succeeds.
+    const third = await h.sdk.sendMessage(conversation, 'fresh command');
+    assert.equal(h.commands.length, 4);
+    assert.equal(commandMessage(h.commands[3]).messageId, third);
+    assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
+  }
+});
