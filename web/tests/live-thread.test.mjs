@@ -70,3 +70,36 @@ test('receipt-only settlement refreshes the active thread and preserves a draft'
     await server.close();
   }
 });
+
+test('direct SDK send shows pending before transport receipt and cannot clobber another thread', async () => {
+  const server = await createServer({ server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+  let browser;
+  try {
+    await server.listen();
+    const { port } = server.httpServer.address();
+    browser = await chromium.launch();
+    const page = await browser.newPage();
+    await page.goto('http://127.0.0.1:' + port + '/tests/live-thread.html');
+    await page.locator('form input').nth(2).fill('reader');
+    await page.locator('input[type=password]').fill('test-fixture-only');
+    await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+    await page.getByText('Actual room', { exact: true }).click();
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('deferred actual send');
+    await composer.press('Enter');
+    await page.getByText('deferred actual send',{exact:true}).waitFor({timeout:3000});
+    await page.getByRole('status',{name:'PENDING_OUTBOX'}).waitFor();
+    await page.getByText('Second room',{exact:true}).click();
+    await composer.fill('new room draft');
+    await page.evaluate(()=>window.fixtureFinishSend());
+    await page.getByRole('heading',{name:'Second room'}).waitFor();
+    assert.equal(await page.getByText('deferred actual send',{exact:true}).count(),0);
+    assert.equal(await composer.inputValue(),'new room draft');
+    await page.getByText('Actual room',{exact:true}).click();
+    await page.getByText('deferred actual send',{exact:true}).waitFor();
+    await page.getByRole('status',{name:'COMMITTED'}).waitFor();
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+});

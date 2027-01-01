@@ -1,13 +1,20 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { ConversationType, MessageDeliveryStatus, VibeClient, type VibeEventMap } from '@vibe/sdk';
+import { ConversationType, MessageDeliveryStatus, VibeClient, type VibeEventMap, Frame, FrameType, BufferUtil, decodeQueuedSend } from '@vibe/sdk';
 import { App } from '../src/App';
 
 let signedIn: VibeClient | undefined;
+let held: { frame: Frame; resolve: (reply: Frame) => void } | undefined;
 VibeClient.prototype.connect = function () {};
 VibeClient.prototype.login = async function () {
   signedIn = this;
-  for (const [conversationId, title] of [['one', 'Example room'], ['two', 'Second room']]) {
+  // Local authentication fixture; actual SDK send/outbox with a deferred result.
+  Object.assign(this, {
+    authenticatedUserId: 'reader', authReady: true,
+    transport: { isOpen: () => true, send: () => true },
+    send(frame: Frame) { return new Promise<Frame>(resolve => { held={frame,resolve}; }); },
+  });
+  for (const [conversationId, title] of [['one', 'Example room'], ['two', 'Second room'], ['00000000-0000-4000-8000-000000000002','Actual room']]) {
     this.storage.saveConversation({
       conversationId, title, type: ConversationType.GROUP, createdAt: 0, lastSeq: 0n, unreadCount: 0,
     });
@@ -17,6 +24,24 @@ VibeClient.prototype.login = async function () {
 
 let seq = 0n;
 Object.assign(window, {
+  fixtureFinishSend() {
+    if (!held) throw new Error('No pending transport response');
+    const { frame, resolve } = held;
+    held=undefined;
+    const view=new DataView(frame.payload.buffer,frame.payload.byteOffset,frame.payload.byteLength);
+    const outer=BufferUtil.readString(view,2);
+    const conv=BufferUtil.readUUID(view,outer.nextOffset);
+    const queued=decodeQueuedSend({clientMessageId:outer.value,
+      commandType:view.getUint16(0,false),conversationId:conv.value,payload:frame.payload,
+      createdAt:0,retryCount:0},'reader');
+    const identity=new TextEncoder().encode(queued.messageId);
+    const reply=new Uint8Array(23+identity.length);
+    const rv=new DataView(reply.buffer);
+    rv.setBigInt64(1,43n,false);
+    rv.setUint32(19,identity.length,false);
+    reply.set(identity,23);
+    resolve(Frame.create(FrameType.COMMAND_RESULT,frame.header.correlationId,reply));
+  },
   fixtureQueue(conversationId: string, messageId: string, content: string) {
     if (!signedIn) throw new Error('Fixture has not authenticated');
     signedIn.storage.saveMessage({
