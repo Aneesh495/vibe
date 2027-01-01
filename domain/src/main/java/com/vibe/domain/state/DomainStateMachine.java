@@ -69,14 +69,19 @@ public final class DomainStateMachine {
         IdempotencyTracker.CheckResult check = idempotencyTracker.check(key, command.contentHash());
         if (check.status() == IdempotencyTracker.Status.IDEMPOTENT_REPLAY) {
             IdempotencyRecord rec = check.record();
-            // The historical content hash does not include the reply target
-            // or generated message UUID. Check the immutable committed
-            // identity before acknowledging an apparent retry. This also
-            // preserves compatibility with snapshots containing old hashes.
+            // The historical content hash does not include the reply target.
+            // Recover the original committed UUID from the durable receipt.
+            // A retried caller may regenerate its proposed UUID: the server
+            // contract still returns the original, never replaces it.
             if (command instanceof SendMessageCommand send) {
-                Message existing = messagesById.get(send.messageId());
+                Message existing = null;
+                try {
+                    UUID committedId = UUID.fromString(new String(rec.resultPayload(), StandardCharsets.UTF_8));
+                    existing = messagesById.get(committedId);
+                } catch (IllegalArgumentException ignored) {
+                    // A missing or non-message receipt cannot establish identity.
+                }
                 if (existing == null ||
-                        !Arrays.equals(rec.resultPayload(), send.messageId().toString().getBytes(StandardCharsets.UTF_8)) ||
                         !existing.conversationId().equals(send.conversationId()) ||
                         !existing.senderUserId().equals(send.callerUserId()) ||
                         !existing.clientMessageId().equals(send.clientMessageId()) ||

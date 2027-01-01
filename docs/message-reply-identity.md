@@ -14,8 +14,9 @@ the committed message identity, original result UUID, sequence, sender,
 conversation, client ID, and reply target, against the actual stored
 message. This preserves valid persisted retry records without changing
 their hash or deriving the identity from edited message text. An exact
-retry returns the saved sequence without another mutation; changed reply
-metadata is a conflict. This is not a general collision-proof command
+retry returns the saved sequence and original UUID without another
+mutation, even if a caller regenerates its proposed UUID (the existing
+server deduplication contract); changed reply metadata is a conflict. This is not a general collision-proof command
 digest redesign or a migration of previously invalid historical logs.
 
 Native controls exercise valid replies, missing and foreign parents,

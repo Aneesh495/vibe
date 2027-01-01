@@ -191,6 +191,9 @@ class DomainStateMachineTest {
         SendMessageCommand valid = replyCommand("valid", replyId, first, parent);
         assertThat(stateMachine.apply(valid).assignedSeq()).isEqualTo(3);
         assertThat(stateMachine.apply(valid).assignedSeq()).isEqualTo(3);
+        var regenerated = stateMachine.apply(replyCommand("valid", UUID.randomUUID(), first, parent));
+        assertThat(regenerated.assignedSeq()).isEqualTo(3);
+        assertThat(new String(regenerated.payload(), java.nio.charset.StandardCharsets.UTF_8)).isEqualTo(replyId.toString());
         assertThat(stateMachine.getMessages(first, 1, 20).get(2).replyToMessageId()).isEqualTo(parent);
 
         var changed = stateMachine.apply(replyCommand("valid", replyId, first, sibling));
