@@ -442,4 +442,27 @@ class SqliteClientStorageTest {
             assertThat(reopened.getPendingOutbox()).extracting(OutboxItem::retryCount).containsExactly(1,2,0,0);
         }
     }
+
+    @Test
+    void testMissingEstablishedQueueOrderFailsClosedOnReadAndReopen(@TempDir Path directory) throws Exception {
+        Path path;
+        try (SqliteClientStorage db = new SqliteClientStorage(directory,"missing-order")) {
+            path = db.databasePath();
+            db.enqueueOutbox(new OutboxItem("retained",CommandType.SEND_MESSAGE,UUID.randomUUID(),new byte[]{7},1L,0));
+            try (var raw = DriverManager.getConnection("jdbc:sqlite:" + path);
+                 var stmt = raw.createStatement()) {
+                stmt.execute("DELETE FROM outbox_enqueue_order WHERE client_message_id='retained'");
+            }
+            assertThatThrownBy(db::getPendingOutbox).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("durable enqueue order");
+        }
+        assertThatThrownBy(() -> new SqliteClientStorage(directory,"missing-order"))
+                .isInstanceOf(SQLException.class).hasMessageContaining("durable enqueue order");
+        try (var raw = DriverManager.getConnection("jdbc:sqlite:" + path);
+             var stmt = raw.createStatement();
+             var rs = stmt.executeQuery("SELECT payload FROM outbox WHERE client_message_id='retained'")) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getBytes(1)).isEqualTo(new byte[]{7});
+        }
+    }
 }
