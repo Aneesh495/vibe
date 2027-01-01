@@ -546,7 +546,7 @@ public final class VibeClient implements AutoCloseable {
             }
             CommandResultPayload result = CommandResultPayload.decode(resFrame.payload().duplicate());
             try {
-                active.storage().resolveQueuedMessage(item, result.isSuccess());
+                active.storage().resolveQueuedMessage(item, result);
             } catch (SQLException e) {
                 // The server result remains authoritative. A failed local
                 // transaction keeps the exact command queued for reconciliation.

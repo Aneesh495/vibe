@@ -3,6 +3,7 @@ package com.vibe.sdk;
 import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
 import com.vibe.protocol.payload.CommandType;
+import com.vibe.protocol.payload.CommandResultPayload;
 import com.vibe.sdk.storage.*;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
@@ -228,5 +230,59 @@ class SqliteClientStorageTest {
 
         storage.setSyncState("last_sync", "1720000000");
         assertThat(storage.getSyncState("last_sync")).contains("1720000000");
+    }
+
+    @Test
+    void sequenceReceiptAndOutboxDeletionAreAtomicAndIdentityBound(@TempDir Path directory) throws Exception {
+        UUID conv = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        var first = new SendMessageCommand(UUID.randomUUID(), now, "u-fixture", "device",
+                "receipt-first", UUID.randomUUID(), conv, "first", null);
+        var second = new SendMessageCommand(UUID.randomUUID(), now + 1, "u-fixture", "device",
+                "receipt-second", UUID.randomUUID(), conv, "second", null);
+        var item = outbox(first);
+        var other = outbox(second);
+        byte[] matching = first.messageId().toString().getBytes(StandardCharsets.UTF_8);
+        var result = CommandResultPayload.success(7, now, matching);
+        try (var db = new SqliteClientStorage(directory, "receipt-atomic")) {
+            db.saveConversation(new StoredConversation(conv, ConversationType.GROUP, "fixture", now, 0, 0));
+            db.persistPendingMessage(pending(first), item);
+            assertThatThrownBy(() -> db.resolveQueuedMessage(item,
+                    CommandResultPayload.success(7, now, new byte[]{1,2,3}))).isInstanceOf(SQLException.class);
+            assertThatThrownBy(() -> db.resolveQueuedMessage(item,
+                    CommandResultPayload.success(0, now, matching))).isInstanceOf(SQLException.class);
+            assertThat(db.getPendingOutbox()).hasSize(1);
+            String url = "jdbc:sqlite:" + db.databasePath().toAbsolutePath();
+            try (var jdbc = DriverManager.getConnection(url); var stmt = jdbc.createStatement()) {
+                stmt.execute("CREATE TRIGGER refuse_receipt_delete BEFORE DELETE ON outbox "
+                        + "BEGIN SELECT RAISE(ABORT, 'receipt delete fixture'); END");
+            }
+            assertThatThrownBy(() -> db.resolveQueuedMessage(item, result)).isInstanceOf(SQLException.class);
+            assertThat(db.getMessages(conv, 10, 0).getFirst().seqNumber()).isZero();
+            assertThat(db.getMessages(conv, 10, 0).getFirst().status()).isEqualTo(MessageDeliveryStatus.PENDING_OUTBOX);
+            assertThat(db.getPendingOutbox()).hasSize(1);
+            try (var jdbc = DriverManager.getConnection(url); var stmt = jdbc.createStatement()) {
+                stmt.execute("DROP TRIGGER refuse_receipt_delete");
+            }
+            db.resolveQueuedMessage(item, result);
+            assertThat(db.getMessages(conv, 10, 0).getFirst().seqNumber()).isEqualTo(7);
+            assertThat(db.getMessages(conv, 10, 0).getFirst().status()).isEqualTo(MessageDeliveryStatus.COMMITTED);
+            assertThat(db.getConversation(conv).orElseThrow().lastSeq()).isZero();
+
+            db.persistPendingMessage(pending(second), other);
+            db.saveMessage(new StoredMessage(second.messageId(), conv, second.callerUserId(), 9,
+                    second.content(), second.timestamp(), MessageDeliveryStatus.DELIVERED, null, null, 0));
+            byte[] otherId = second.messageId().toString().getBytes(StandardCharsets.UTF_8);
+            assertThatThrownBy(() -> db.resolveQueuedMessage(other,
+                    CommandResultPayload.success(8, now, otherId))).isInstanceOf(SQLException.class);
+            assertThat(db.isCurrentQueuedMessage(other)).isTrue();
+            db.resolveQueuedMessage(other, CommandResultPayload.success(9, now, otherId));
+            assertThat(db.getMessages(conv, 10, 0).getFirst().status()).isEqualTo(MessageDeliveryStatus.DELIVERED);
+            assertThat(db.getPendingOutbox()).isEmpty();
+        }
+        try (var db = new SqliteClientStorage(directory, "receipt-atomic")) {
+            assertThat(db.getMessages(conv, 10, 0)).extracting(StoredMessage::seqNumber).containsExactly(9L, 7L);
+            assertThat(db.getPendingOutbox()).isEmpty();
+        }
     }
 }

@@ -452,6 +452,14 @@ class VibeClientIntegrationTest {
             listener.close();
             for (Socket peer : peers) closePeer(peer);
             workers.shutdownNow();
+            try {
+                if (!workers.awaitTermination(5, TimeUnit.SECONDS)) {
+                    throw new IOException("Fixture proxy workers did not stop");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted closing fixture proxy", interrupted);
+            }
         }
     }
 
@@ -512,6 +520,12 @@ class VibeClientIntegrationTest {
                     .singleElement().satisfies(message -> assertThat(message.messageId()).isEqualTo(send.messageId()));
 
             try (VibeClient reopened = new VibeClient(cfg)) {
+                BlockingQueue<ConversationEventPayload> replayEvents = new LinkedBlockingQueue<>();
+                reopened.addListener(new VibeClientListener() {
+                    @Override public void onMessageReceived(ConversationEventPayload event) {
+                        if (event.eventType() == ConversationEventPayload.EVENT_MESSAGE_SENT) replayEvents.offer(event);
+                    }
+                });
                 reopened.start().get(5, TimeUnit.SECONDS);
                 var auth = reopened.login("lostreceipt", "fixture-pass").get(5, TimeUnit.SECONDS);
                 assertThat(auth.isSuccess()).isTrue();
@@ -523,6 +537,13 @@ class VibeClientIntegrationTest {
                 assertThat(replayResult.isSuccess()).isTrue();
                 assertThat(replayResult.assignedSeq()).isEqualTo(committed.assignedSeq());
                 assertThat(replayResult.payload()).isEqualTo(committed.payload());
+                var replayEvent = replayEvents.poll(10, TimeUnit.SECONDS);
+                assertThat(replayEvent).isNotNull();
+                var replayMessage = MessageSentEvent.decode(replayEvent.eventId(), replayEvent.conversationId(),
+                        replayEvent.seqNumber(), replayEvent.senderUserId(), ByteBuffer.wrap(replayEvent.payload()));
+                assertThat(replayEvent.seqNumber()).isEqualTo(committed.assignedSeq());
+                assertThat(replayMessage.messageId()).isEqualTo(send.messageId());
+                assertThat(replayMessage.clientMessageId()).isEqualTo(original.clientMessageId());
                 long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
                 while ((!reopened.storage().getPendingOutbox().isEmpty()
                         || reopened.storage().getMessages(conv, 10, 0).getFirst().seqNumber() == 0)

@@ -109,3 +109,9 @@ connections when its loop terminates; a connection close action whose
 reactor refuses further tasks releases the socket directly. The offline
 integration test shuts down the real loopback server and waits for the
 client's peer connection to close before attempting local enqueue.
+
+### Sequence-bearing receipts and restart reconciliation
+
+A successful SEND_MESSAGE result carries the assigned server sequence and the original message identifier. The Java client validates that receipt against its immutable outbox envelope. Within the same SQLite transaction it records the assigned sequence, applies the allowed status transition and removes that exact outbox item. A conflicting identity/sequence or a failed local transaction retains the queued command; a previously delivered status is not downgraded. A receipt does not advance the conversation replay frontier: it proves one message, not that every earlier event has reached the cache.
+
+The loopback integration fixture forwards the actual protocol to a standalone server, removes a real success result and suppresses the corresponding event, then closes the socket. A new server reconstructs its WAL and a new client reauthenticates using the same device and account-scoped database. The retry uses byte-identical command content and the same client/message identifiers; server history retains one original message and the subsequent distinct message receives a strictly later sequence (receipt events may occupy intervening positions). A second fixture delivers the authoritative result without fanout and checks that SQLite still records the sequence. This is bounded standalone restart evidence, not a claim of transparent token resume, replicated crash atomicity, device-loss recovery or general exactly-once delivery.

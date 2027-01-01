@@ -4,11 +4,13 @@ import com.vibe.domain.command.DomainCommandCodec;
 import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
 import com.vibe.protocol.payload.CommandType;
+import com.vibe.protocol.payload.CommandResultPayload;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.*;
@@ -375,6 +377,25 @@ public final class SqliteClientStorage implements AutoCloseable {
      * in one transaction. An already consumed result is an idempotent no-op.
      */
     public synchronized void resolveQueuedMessage(OutboxItem item, boolean accepted) throws SQLException {
+        // Legacy local callers have no sequence-bearing receipt.
+        resolveQueuedMessage(item, accepted, 0L);
+    }
+
+    /**
+     * Bind a real server receipt to the immutable queued identity and persist
+     * its assigned sequence, even if the conversation event never arrives.
+     */
+    public synchronized void resolveQueuedMessage(OutboxItem item, CommandResultPayload result) throws SQLException {
+        SendMessageCommand send = decodeSend(item);
+        long assigned = result.isSuccess() ? result.assignedSeq() : 0L;
+        if (result.isSuccess() && (assigned <= 0 || !Arrays.equals(result.payload(),
+                send.messageId().toString().getBytes(StandardCharsets.UTF_8)))) {
+            throw new SQLException("Successful receipt lacks matching message identity or assigned sequence");
+        }
+        resolveQueuedMessage(item, result.isSuccess(), assigned);
+    }
+
+    private void resolveQueuedMessage(OutboxItem item, boolean accepted, long assignedSeq) throws SQLException {
         SendMessageCommand send = decodeSend(item);
         transaction(() -> {
             var existing = outboxById(item.clientMessageId());
@@ -388,6 +409,19 @@ public final class SqliteClientStorage implements AutoCloseable {
                 throw new SQLException("Outbox command does not match message");
             }
             // A delivered/read event may already have raced ahead of the ACK.
+            // A receipt assigns this message's sequence, not the contiguous
+            // subscription cursor (earlier unseen events may still exist).
+            if (accepted && assignedSeq > 0) {
+                if (msg.seqNumber() != 0 && msg.seqNumber() != assignedSeq) {
+                    throw new SQLException("Receipt disagrees with cached message sequence");
+                }
+                try (PreparedStatement ps = connection.prepareStatement(
+                        "UPDATE messages SET seq_number = ? WHERE message_id = ?")) {
+                    ps.setLong(1, assignedSeq);
+                    ps.setString(2, msg.messageId().toString());
+                    ps.executeUpdate();
+                }
+            }
             if (msg.status() == MessageDeliveryStatus.PENDING_OUTBOX
                     || (accepted && msg.status() == MessageDeliveryStatus.FAILED)) {
                 updateMessageStatus(msg.messageId(), accepted
