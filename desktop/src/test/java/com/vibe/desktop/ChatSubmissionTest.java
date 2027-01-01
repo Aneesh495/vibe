@@ -8,6 +8,7 @@ import com.vibe.domain.entity.ConversationType;
 import com.vibe.sdk.client.VibeClient;
 import com.vibe.sdk.config.VibeClientConfig;
 import com.vibe.sdk.storage.MessageDeliveryStatus;
+import com.vibe.sdk.storage.SqliteClientStorage;
 import com.vibe.server.VibeServer;
 import com.vibe.server.VibeServerConfig;
 import org.junit.jupiter.api.Test;
@@ -26,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
 
 class ChatSubmissionTest {
@@ -121,6 +123,13 @@ class ChatSubmissionTest {
             var outboxBefore = client.storage().getPendingOutbox();
             try (var conn = DriverManager.getConnection(db); var stmt = conn.createStatement()) {
                 stmt.execute("DROP TRIGGER reject_desktop_outbox");
+            }
+            try (var foreignStore = new SqliteClientStorage(dir.resolve("foreign"), "other-account")) {
+                assertThatThrownBy(() -> client.submitMessage(conv.conversationId(), "wrong account", null,
+                        parent.messageId(), foreignStore)).isInstanceOf(IllegalStateException.class);
+                assertThat(client.storage().getMessages(conv.conversationId(), 10, 0)).hasSize(1);
+                assertThat(client.storage().getPendingOutbox()).isEmpty();
+                assertThat(foreignStore.getPendingOutbox()).isEmpty();
             }
             server.close();
             stopped = true;

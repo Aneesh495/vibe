@@ -4,6 +4,8 @@ import com.vibe.desktop.model.DesktopState;
 import com.vibe.desktop.theme.VibeDarkTheme;
 import com.vibe.domain.entity.AttachmentInfo;
 import com.vibe.sdk.client.AttachmentProgressListener;
+import com.vibe.sdk.client.VibeClient;
+import com.vibe.sdk.storage.SqliteClientStorage;
 import com.vibe.sdk.storage.MessageDeliveryStatus;
 import com.vibe.sdk.storage.StoredConversation;
 import com.vibe.sdk.storage.StoredMessage;
@@ -21,6 +23,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.UUID;
+import java.util.Objects;
 
 /**
  * Main chat thread pane displaying messages, delivery checkmarks, emoji reactions,
@@ -45,6 +48,11 @@ public final class ChatThreadPanel extends JPanel {
     private volatile AttachmentInfo stagedAttachment = null;
     private volatile UUID stagedReplyToMessageId = null;
     private final JLabel attachmentPreview = new JLabel(" ");
+    private final JLabel sendStatus = new JLabel(" ");
+    private ComposerContext statusContext;
+    private UUID statusMessageId;
+
+    private record ComposerContext(VibeClient client, SqliteClientStorage storage, UUID conversationId) {}
     private final JPanel replyBanner = new JPanel(new BorderLayout());
     private final JLabel replyBannerText = new JLabel(" ");
     private final JButton cancelReplyBtn = VibeDarkTheme.createSecondaryButton("✕");
@@ -160,6 +168,9 @@ public final class ChatThreadPanel extends JPanel {
         bottomContainer.add(Box.createVerticalStrut(2));
         bottomContainer.add(uploadProgress);
         bottomContainer.add(attachmentPreview);
+        sendStatus.setFont(VibeDarkTheme.FONT_SMALL);
+        sendStatus.setForeground(VibeDarkTheme.TEXT_SECONDARY);
+        bottomContainer.add(sendStatus);
         bottomContainer.add(inputRow);
         add(bottomContainer, BorderLayout.SOUTH);
 
@@ -207,6 +218,11 @@ public final class ChatThreadPanel extends JPanel {
     }
 
     private void onStateChanged() {
+        if (statusContext != null && !isCurrentComposer(statusContext)) {
+            sendStatus.setText(" ");
+            statusContext = null;
+            statusMessageId = null;
+        }
         StoredConversation conv = state.getSelectedConversation();
         if (conv != null) {
             headerTitle.setText(conv.title() + " (" + conv.type() + ")");
@@ -271,31 +287,84 @@ public final class ChatThreadPanel extends JPanel {
         }
     }
 
+    private boolean isCurrentComposer(ComposerContext context) {
+        StoredConversation conv = state.getSelectedConversation();
+        if (state.getClient() != context.client() || conv == null ||
+                !Objects.equals(conv.conversationId(), context.conversationId())) return false;
+        try {
+            return context.client().storage() == context.storage();
+        } catch (IllegalStateException e) {
+            return false;
+        }
+    }
+
+    private void showSendStatus(String text, boolean failure) {
+        sendStatus.setText(text);
+        sendStatus.setForeground(failure ? VibeDarkTheme.STATUS_DANGER : VibeDarkTheme.TEXT_SECONDARY);
+    }
+
     private void sendMessage() {
         StoredConversation conv = state.getSelectedConversation();
-        String text = inputField.getText().trim();
-        if ((text.isEmpty() && stagedAttachment == null) || conv == null) {
+        VibeClient source = state.getClient();
+        String draft = inputField.getText();
+        String text = draft.trim();
+        AttachmentInfo attachment = stagedAttachment;
+        UUID reply = stagedReplyToMessageId;
+        if ((text.isEmpty() && attachment == null) || conv == null || source == null) return;
+
+        final ComposerContext context;
+        try {
+            context = new ComposerContext(source, source.storage(), conv.conversationId());
+        } catch (IllegalStateException e) {
+            showSendStatus("Not saved. Sign in to a verified local account.", true);
+            return;
+        }
+        final VibeClient.MessageSubmission submission;
+        try {
+            submission = source.submitMessage(context.conversationId(), text, attachment, reply, context.storage());
+        } catch (Exception failure) {
+            if (isCurrentComposer(context)) {
+                statusContext = context;
+                statusMessageId = null;
+                showSendStatus("Not saved. Your draft is unchanged; try again.", true);
+            }
+            log.warn("Unable to persist chat draft", failure);
             return;
         }
 
-        inputField.setText("");
-        AttachmentInfo att = stagedAttachment;
-        stagedAttachment = null;
-        attachmentPreview.setVisible(false);
+        if (!isCurrentComposer(context)) return;
+        // The cache row and exact outbox command are durable together. The
+        // submitted draft must not be restored even if the reply is lost.
+        if (Objects.equals(inputField.getText(), draft) &&
+                Objects.equals(stagedAttachment, attachment) && Objects.equals(stagedReplyToMessageId, reply)) {
+            inputField.setText("");
+            stagedAttachment = null;
+            attachmentPreview.setVisible(false);
+            stagedReplyToMessageId = null;
+            replyBanner.setVisible(false);
+        }
+        statusContext = context;
+        statusMessageId = submission.messageId();
+        showSendStatus(source.isAuthenticated() ? "Saved locally; sending…" : "Queued locally", false);
+        state.refreshMessagesForSelected();
+        state.refreshConversations();
 
-        UUID replyTo = stagedReplyToMessageId;
-        stagedReplyToMessageId = null;
-        replyBanner.setVisible(false);
-
-        state.getClient().sendMessage(conv.conversationId(), text, att, replyTo).thenAccept(res -> {
-            SwingUtilities.invokeLater(() -> {
-                state.refreshMessagesForSelected();
-                state.refreshConversations();
-            });
-        }).exceptionally(ex -> {
-            log.error("Failed to send message", ex);
-            return null;
-        });
+        submission.result().whenComplete((result, failure) -> SwingUtilities.invokeLater(() -> {
+            if (!isCurrentComposer(context)) return;
+            state.refreshMessagesForSelected();
+            state.refreshConversations();
+            if (!Objects.equals(statusMessageId, submission.messageId())) return;
+            if (failure != null) {
+                showSendStatus("Saved locally; delivery not confirmed.", true);
+                log.warn("Chat delivery not confirmed", failure);
+            } else if (!result.isSuccess()) {
+                showSendStatus("Saved locally; server did not confirm delivery.", true);
+            } else if (result.assignedSeq() == 0) {
+                showSendStatus("Queued locally", false);
+            } else {
+                showSendStatus("Server accepted", false);
+            }
+        }));
     }
 
     // Message Cell Renderer

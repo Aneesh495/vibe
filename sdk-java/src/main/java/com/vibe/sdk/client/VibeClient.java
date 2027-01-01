@@ -493,9 +493,31 @@ public final class VibeClient implements AutoCloseable {
             AttachmentInfo attachment,
             UUID replyToMessageId
     ) {
+        try {
+            return submitMessage(conversationId, content, attachment, replyToMessageId).result();
+        } catch (SQLException | RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    /** Receipt for the local durable transaction, distinct from the eventual server result. */
+    public record MessageSubmission(UUID messageId, CompletableFuture<CommandResultPayload> result) {}
+
+    public MessageSubmission submitMessage(UUID conversationId, String content,
+                                           AttachmentInfo attachment, UUID replyToMessageId) throws SQLException {
+        return submitMessage(conversationId, content, attachment, replyToMessageId, null);
+    }
+
+    /** An optional expected store binds a prepared draft to its original local account. */
+    public MessageSubmission submitMessage(UUID conversationId, String content,
+                                           AttachmentInfo attachment, UUID replyToMessageId,
+                                           SqliteClientStorage expectedStorage) throws SQLException {
         LocalSession active = session;
         if (active == null || !running.get()) {
-            return CompletableFuture.failedFuture(new IllegalStateException("No verified local account"));
+            throw new IllegalStateException("No verified local account");
+        }
+        if (expectedStorage != null && active.storage() != expectedStorage) {
+            throw new IllegalStateException("Prepared draft belongs to a different local account");
         }
         UUID messageId = UUID.randomUUID();
         String clientMsgId = "m-" + UUID.randomUUID();
@@ -526,34 +548,41 @@ public final class VibeClient implements AutoCloseable {
             ), item);
         } catch (SQLException e) {
             log.error("Failed to persist message to SQLite outbox: {}", e.getMessage(), e);
-            return CompletableFuture.failedFuture(e);
+            throw e;
         }
 
         // If not connected, outbox processor will drain when connection restores
         if (activeSession() != active) {
-            return CompletableFuture.completedFuture(
+            return new MessageSubmission(messageId, CompletableFuture.completedFuture(
                     CommandResultPayload.success(0L, 0L, messageId.toString().getBytes(StandardCharsets.UTF_8))
-            );
+            ));
         }
 
-        CommandPayload cmdPayload = new CommandPayload(CommandType.SEND_MESSAGE, clientMsgId, conversationId, payloadBytes);
-        long cid = nextCorrelationId();
-        Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
+        // From this point the local transaction has completed. A transport setup
+        // failure is a delivery failure, never a failure to accept the draft.
+        try {
+            CommandPayload cmdPayload = new CommandPayload(CommandType.SEND_MESSAGE, clientMsgId, conversationId, payloadBytes);
+            long cid = nextCorrelationId();
+            Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
 
-        return sendForSession(active, frame, cid).thenApply(resFrame -> {
-            if (resFrame.type() != FrameType.COMMAND_RESULT) {
-                throw new CompletionException(new IOException("Unexpected response to send command"));
-            }
-            CommandResultPayload result = CommandResultPayload.decode(resFrame.payload().duplicate());
-            try {
-                active.storage().resolveQueuedMessage(item, result);
-            } catch (SQLException e) {
-                // The server result remains authoritative. A failed local
-                // transaction keeps the exact command queued for reconciliation.
-                log.warn("Message result received but local outbox resolution failed: {}", e.getMessage(), e);
-            }
-            return result;
-        });
+            var resultFuture = sendForSession(active, frame, cid).thenApply(resFrame -> {
+                if (resFrame.type() != FrameType.COMMAND_RESULT) {
+                    throw new CompletionException(new IOException("Unexpected response to send command"));
+                }
+                CommandResultPayload result = CommandResultPayload.decode(resFrame.payload().duplicate());
+                try {
+                    active.storage().resolveQueuedMessage(item, result);
+                } catch (SQLException e) {
+                    // The server result remains authoritative. A failed local
+                    // transaction keeps the exact command queued for reconciliation.
+                    log.warn("Message result received but local outbox resolution failed: {}", e.getMessage(), e);
+                }
+                return result;
+            });
+            return new MessageSubmission(messageId, resultFuture);
+        } catch (RuntimeException e) {
+            return new MessageSubmission(messageId, CompletableFuture.failedFuture(e));
+        }
     }
 
     public CompletableFuture<CommandResultPayload> addReaction(UUID conversationId, UUID messageId, String emoji) {
