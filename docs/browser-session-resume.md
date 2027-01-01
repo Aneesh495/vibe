@@ -6,7 +6,7 @@ local storage and exact pending bytes. On a new socket, the client checks
 the correlated HANDSHAKE_ACK before attempting token authentication. It
 accepts only the original user ID on the same connection generation and
 storage scope. Pending commands remain untouched until that authentication
-succeeds; then subscriptions are restored and the existing drain protocol
+succeeds; then subscriptions are restored (malformed optional cached conversation identifiers are skipped) and the existing drain protocol
 reconciles them using their original identities.
 
 A rejected or foreign token response is never allowed to select an account

@@ -462,7 +462,11 @@ export class VibeClient {
 
   private resubscribeConversations(): void {
     for (const conv of this.storage.getAllConversations()) {
-      this.subscribe(conv.conversationId, conv.lastSeq);
+      // Conversation metadata is an optional local cache, independently
+      // of the validated outbox. A damaged entry cannot abort recovery.
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conv.conversationId)) continue;
+      try { this.subscribe(conv.conversationId, conv.lastSeq); }
+      catch { /* Ignore this cache entry; continue with the durable queue. */ }
     }
   }
 

@@ -783,6 +783,9 @@ test('socket reconnect negotiates, authenticates the same account and drains exa
   installStorage();
   const h=reconnectHarness();
   await h.sdk.login('alice','synthetic');
+  h.sdk.storage.saveConversation({conversationId:'damaged-cache-entry',title:'Invalid optional metadata',
+    type:'GROUP' as any,createdAt:0,lastSeq:0n,unreadCount:0});
+
   h.transport.open=false; h.state('CLOSED');
   const id=await h.sdk.sendMessage(conversation,'offline exact signal');
   const queued=h.sdk.storage.getPendingOutbox()[0];
