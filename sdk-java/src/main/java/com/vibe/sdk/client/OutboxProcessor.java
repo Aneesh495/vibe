@@ -1,19 +1,15 @@
 package com.vibe.sdk.client;
 
-import com.vibe.domain.command.DomainCommand;
-import com.vibe.domain.command.DomainCommandCodec;
-import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.protocol.Frame;
 import com.vibe.protocol.FrameType;
 import com.vibe.protocol.payload.CommandPayload;
 import com.vibe.protocol.payload.CommandResultPayload;
-import com.vibe.sdk.storage.MessageDeliveryStatus;
+import com.vibe.protocol.payload.CommandType;
 import com.vibe.sdk.storage.OutboxItem;
 import com.vibe.sdk.storage.SqliteClientStorage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -70,6 +66,10 @@ public final class OutboxProcessor implements AutoCloseable {
                     }
 
                     try {
+                        if (item.commandType() == CommandType.SEND_MESSAGE
+                                && !storage.isCurrentQueuedMessage(item)) {
+                            continue;
+                        }
                         CommandPayload cmdPayload = new CommandPayload(
                                 item.commandType(),
                                 item.clientMessageId(),
@@ -85,24 +85,16 @@ public final class OutboxProcessor implements AutoCloseable {
 
                         if (resp.type() == FrameType.COMMAND_RESULT) {
                             CommandResultPayload resPayload = CommandResultPayload.decode(resp.payload().duplicate());
-                            if (resPayload.isSuccess()) {
+                            if (item.commandType() == CommandType.SEND_MESSAGE) {
+                                storage.resolveQueuedMessage(item, resPayload.isSuccess());
+                            } else {
                                 storage.removeOutbox(item.clientMessageId());
-                                if (item.conversationId() != null) {
-                                    // Parse original command to find messageId if applicable
-                                    try {
-                                        DomainCommand decodedCmd = DomainCommandCodec.decode(ByteBuffer.wrap(item.payload()));
-                                        if (decodedCmd instanceof SendMessageCommand sendCmd) {
-                                            storage.updateMessageStatus(sendCmd.messageId(), MessageDeliveryStatus.COMMITTED);
-                                        }
-                                    } catch (Exception e) {
-                                        log.debug("Could not decode domain command for message status update: {}", e.getMessage());
-                                    }
-                                }
+                            }
+                            if (resPayload.isSuccess()) {
                                 log.debug("Successfully drained outbox item {}", item.clientMessageId());
                             } else {
                                 String errorMsg = new String(resPayload.payload(), StandardCharsets.UTF_8);
                                 log.warn("Outbox item {} rejected by server: {}", item.clientMessageId(), errorMsg);
-                                storage.removeOutbox(item.clientMessageId());
                             }
                         } else {
                             log.warn("Unexpected response to outbox item {}: {}", item.clientMessageId(), resp.type());

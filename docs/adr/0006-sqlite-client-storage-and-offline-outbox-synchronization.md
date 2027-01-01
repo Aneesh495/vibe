@@ -21,8 +21,10 @@ sequenceDiagram
     participant Server as Vibe Cluster
 
     UI->>SDK: sendMessage("Hello while offline")
+    SDK->>Storage: begin transaction
     SDK->>Storage: insertMessage(status: PENDING_OUTBOX)
     SDK->>Outbox: enqueueOutbox(clientMessageId: m-123)
+    SDK->>Storage: commit transaction
     UI-->>UI: Render message with clock icon (⏳)
 
     Note over SDK,Server: Network Connection Re-established!
@@ -31,8 +33,10 @@ sequenceDiagram
     SDK->>Outbox: drainOutbox()
     Outbox->>Server: Send COMMAND (SEND_MESSAGE, clientMessageId: m-123)
     Server-->>SDK: COMMAND_RESULT (Success, assignedSeq: 42)
+    SDK->>Storage: begin transaction
+    SDK->>Storage: updateMessageStatus(COMMITTED)
     SDK->>Outbox: removeOutbox(m-123)
-    SDK->>Storage: updateMessageStatus(COMMITTED, seq: 42)
+    SDK->>Storage: commit transaction
     UI-->>UI: Update message with single checkmark (✓)
 ```
 
@@ -47,9 +51,20 @@ sequenceDiagram
   - `COMMITTED`: persisted to server WAL or Raft log.
   - `DELIVERED`: confirmed received by target recipient session.
   - `READ`: confirmed rendered by recipient.
-  - `FAILED`: rejected by server business rule or max retries exceeded.
+  - `FAILED`: explicit rejection by the server. Transport failures retain the original pending command.
 - **Idempotency Tagging**: Every outbox item retains its immutable `clientMessageId`. If network ACK is lost after server commit, retransmissions match server deduplication caches without double-posting.
 
 ## Consequences
-- Positive: Instant UI responsiveness and zero data loss during network disruptions.
+- Positive: Immediate UI response after successful local persistence; a rejected SQLite write cannot publish the message or leave a new phantom row.
+- Limit: SQLite WAL with `synchronous=NORMAL` provides transactional consistency, not a guarantee that every preceding commit survives power loss. Network results and local state are separate; if resolution fails after a server reply, the same command remains queued for retry.
 - Positive: Clear visual status indicators reflecting real distributed delivery phases.
+
+## Java transaction boundaries
+
+For a newly generated send identity, the cache row and exact encoded command are inserted in one SQLite transaction by `persistPendingMessage`. The command's message identifier, conversation, sender, content and attachment summary must match the cache row. An identical pending retry is a no-op; a conflicting identity is rejected. Only a committed local transaction permits the direct send or an offline-queued success result.
+
+The background worker validates the queued command against the corresponding local row before sending. Both direct and background command results use `resolveQueuedMessage`: an explicit success commits the pending status, an explicit rejection marks it failed, and the matching command is consumed atomically. A previously delivered/read state is not downgraded by a later result. An already consumed command is a no-op. Transport failures retain the original bytes, including the client message ID. The transaction is serialized on the storage connection; neither a separate message write nor an independent queue delete is a sufficient commit boundary.
+
+The local transaction establishes `message pending iff paired with an outbox item` for newly queued requests until authoritative delivery may advance status while retaining the item. This is not a distributed exactly-once guarantee; server deduplication and authenticated reconnection must also hold. Account/server partitioning of legacy Java storage, competing direct/drain sends, and restart/session-generation reconciliation remain separate concerns. No existing legacy inconsistency is silently repaired by this change.
+
+Regression coverage uses a real SQLite insert trigger and a loopback Java server to show failed local persistence cannot produce a server event. Storage tests also force failure of the queue deletion after the status update, reopen the database, and verify exact retained payload and independent queued items before a successful terminal transition.

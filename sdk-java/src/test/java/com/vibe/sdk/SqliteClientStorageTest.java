@@ -1,5 +1,6 @@
 package com.vibe.sdk;
 
+import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
 import com.vibe.protocol.payload.CommandType;
 import com.vibe.sdk.storage.*;
@@ -9,11 +10,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SqliteClientStorageTest {
 
@@ -93,6 +97,121 @@ class SqliteClientStorageTest {
         List<OutboxItem> remaining = storage.getPendingOutbox();
         assertThat(remaining).hasSize(1);
         assertThat(remaining.get(0).clientMessageId()).isEqualTo("out-2");
+    }
+
+    @Test
+    void pendingMessageAndAcknowledgmentSurviveTransactionFailures(@TempDir Path directory) throws Exception {
+        try (SqliteClientStorage db = new SqliteClientStorage(directory, "atomic")) {
+            UUID conv = UUID.randomUUID();
+            long now = System.currentTimeMillis();
+            db.saveConversation(new StoredConversation(conv, ConversationType.GROUP, "fixture", now, 0, 0));
+            var first = new SendMessageCommand(UUID.randomUUID(), now, "u-fixture", "device", "m-first",
+                    UUID.randomUUID(), conv, "first", null);
+            var second = new SendMessageCommand(UUID.randomUUID(), now + 1, "u-fixture", "device", "m-second",
+                    UUID.randomUUID(), conv, "second", null);
+            var firstItem = outbox(first);
+            var secondItem = outbox(second);
+            String url = "jdbc:sqlite:" + directory.resolve("atomic.db").toAbsolutePath();
+
+            db.persistPendingMessage(pending(first), firstItem);
+            db.persistPendingMessage(pending(first), firstItem);
+            assertThat(db.getPendingOutbox()).hasSize(1);
+            assertThat(db.getPendingOutbox().getFirst().retryCount()).isZero();
+            assertThat(db.getMessages(conv, 10, 0)).hasSize(1);
+
+            // Refuse changed bytes under the same client identity.
+            var conflict = new SendMessageCommand(first.commandId(), now, first.callerUserId(),
+                    first.callerDeviceId(), first.clientMessageId(), first.messageId(),
+                    conv, "changed", null);
+            assertThatThrownBy(() -> db.persistPendingMessage(pending(conflict), outbox(conflict)))
+                    .isInstanceOf(SQLException.class);
+            assertThat(db.isCurrentQueuedMessage(firstItem)).isTrue();
+
+            try (var jdbc = DriverManager.getConnection(url); var stmt = jdbc.createStatement()) {
+                stmt.execute("CREATE TRIGGER refuse_insert BEFORE INSERT ON outbox "
+                        + "BEGIN SELECT RAISE(ABORT, 'insert fixture'); END");
+            }
+            assertThatThrownBy(() -> db.persistPendingMessage(pending(second), secondItem))
+                    .isInstanceOf(SQLException.class);
+            assertThat(db.getMessages(conv, 10, 0)).extracting(StoredMessage::messageId).containsExactly(first.messageId());
+            assertThat(db.getPendingOutbox()).extracting(OutboxItem::clientMessageId).containsExactly("m-first");
+            try (var jdbc = DriverManager.getConnection(url); var stmt = jdbc.createStatement()) {
+                stmt.execute("DROP TRIGGER refuse_insert");
+            }
+            db.persistPendingMessage(pending(second), secondItem);
+
+            // The status update happens before DELETE; a failed DELETE must
+            // roll back that update, retaining the exact original payload.
+            try (var jdbc = DriverManager.getConnection(url); var stmt = jdbc.createStatement()) {
+                stmt.execute("CREATE TRIGGER refuse_delete BEFORE DELETE ON outbox "
+                        + "BEGIN SELECT RAISE(ABORT, 'delete fixture'); END");
+            }
+            assertThatThrownBy(() -> db.resolveQueuedMessage(firstItem, true)).isInstanceOf(SQLException.class);
+            assertThat(status(db, conv, first.messageId())).isEqualTo(MessageDeliveryStatus.PENDING_OUTBOX);
+            assertThat(db.isCurrentQueuedMessage(firstItem)).isTrue();
+            assertThat(db.getPendingOutbox()).hasSize(2);
+            try (var reopened = new SqliteClientStorage(directory, "atomic")) {
+                assertThat(status(reopened, conv, first.messageId())).isEqualTo(MessageDeliveryStatus.PENDING_OUTBOX);
+                assertThat(reopened.getPendingOutbox().getFirst().payload()).isEqualTo(firstItem.payload());
+            }
+            try (var jdbc = DriverManager.getConnection(url); var stmt = jdbc.createStatement()) {
+                stmt.execute("DROP TRIGGER refuse_delete");
+            }
+            db.resolveQueuedMessage(firstItem, true);
+            assertThat(status(db, conv, first.messageId())).isEqualTo(MessageDeliveryStatus.COMMITTED);
+            db.resolveQueuedMessage(firstItem, false);
+            assertThat(status(db, conv, first.messageId())).isEqualTo(MessageDeliveryStatus.COMMITTED);
+            assertThat(db.isCurrentQueuedMessage(firstItem)).isFalse();
+            assertThat(db.getPendingOutbox()).extracting(OutboxItem::clientMessageId).containsExactly("m-second");
+
+            db.resolveQueuedMessage(secondItem, false);
+            assertThat(status(db, conv, second.messageId())).isEqualTo(MessageDeliveryStatus.FAILED);
+            assertThat(db.getPendingOutbox()).isEmpty();
+        }
+        // A fresh process connection observes the same terminal states.
+        try (var reopened = new SqliteClientStorage(directory, "atomic")) {
+            var conv = reopened.getAllConversations().getFirst().conversationId();
+            assertThat(reopened.getMessages(conv, 10, 0)).extracting(StoredMessage::status)
+                    .containsExactlyInAnyOrder(MessageDeliveryStatus.COMMITTED, MessageDeliveryStatus.FAILED);
+            assertThat(reopened.getPendingOutbox()).isEmpty();
+        }
+    }
+
+    @Test
+    void lateOutboxResultCannotDowngradeDeliveredMessage(@TempDir Path directory) throws Exception {
+        try (var db = new SqliteClientStorage(directory, "delivered")) {
+            var conv = UUID.randomUUID();
+            long now = System.currentTimeMillis();
+            db.saveConversation(new StoredConversation(conv, ConversationType.GROUP, "fixture", now, 0, 0));
+            for (boolean accepted : new boolean[]{true, false}) {
+                var cmd = new SendMessageCommand(UUID.randomUUID(), now, "u-fixture", "device",
+                        "m-" + accepted, UUID.randomUUID(), conv, "message", null);
+                var item = outbox(cmd);
+                db.persistPendingMessage(pending(cmd), item);
+                db.updateMessageStatus(cmd.messageId(), MessageDeliveryStatus.DELIVERED);
+                db.resolveQueuedMessage(item, accepted);
+                assertThat(status(db, conv, cmd.messageId())).isEqualTo(MessageDeliveryStatus.DELIVERED);
+                assertThat(db.isCurrentQueuedMessage(item)).isFalse();
+            }
+        }
+    }
+
+    private static StoredMessage pending(SendMessageCommand cmd) {
+        return new StoredMessage(cmd.messageId(), cmd.conversationId(), cmd.callerUserId(), 0,
+                cmd.content(), cmd.timestamp(), MessageDeliveryStatus.PENDING_OUTBOX, null, null, 0);
+    }
+
+    private static OutboxItem outbox(SendMessageCommand cmd) {
+        var encoded = cmd.encode();
+        byte[] payload = new byte[encoded.remaining()];
+        encoded.get(payload);
+        return new OutboxItem(cmd.clientMessageId(), CommandType.SEND_MESSAGE,
+                cmd.conversationId(), payload, cmd.timestamp(), 0);
+    }
+
+    private static MessageDeliveryStatus status(SqliteClientStorage db, UUID conv, UUID message) throws SQLException {
+        return db.getMessages(conv, 10, 0).stream().filter(m -> m.messageId().equals(message))
+                .findFirst().orElseThrow().status();
     }
 
     @Test

@@ -1,15 +1,20 @@
 package com.vibe.sdk.storage;
 
+import com.vibe.domain.command.DomainCommandCodec;
+import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
 import com.vibe.protocol.payload.CommandType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Objects;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -223,6 +228,171 @@ public final class SqliteClientStorage implements AutoCloseable {
     }
 
     // --- Outbox ---
+
+    @FunctionalInterface
+    private interface SqlWork {
+        void run() throws SQLException;
+    }
+
+    // One JDBC connection, serialized by the public synchronized entry points.
+    private void transaction(SqlWork work) throws SQLException {
+        if (!connection.getAutoCommit()) {
+            throw new SQLException("Nested client storage transaction");
+        }
+        connection.setAutoCommit(false);
+        boolean ended = false;
+        try {
+            work.run();
+            connection.commit();
+            ended = true;
+        } catch (SQLException | RuntimeException | Error failure) {
+            try {
+                connection.rollback();
+                ended = true;
+            } catch (SQLException rollbackFailure) {
+                failure.addSuppressed(rollbackFailure);
+                // Never enable autocommit on an unconfirmed rollback.
+                try {
+                    connection.close();
+                } catch (SQLException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            throw failure;
+        } finally {
+            if (ended) {
+                connection.setAutoCommit(true);
+            }
+        }
+    }
+
+    private static SendMessageCommand decodeSend(OutboxItem item) throws SQLException {
+        try {
+            var bytes = ByteBuffer.wrap(item.payload());
+            var decoded = DomainCommandCodec.decode(bytes);
+            if (bytes.hasRemaining() || !(decoded instanceof SendMessageCommand send)
+                    || item.commandType() != CommandType.SEND_MESSAGE
+                    || !Objects.equals(item.clientMessageId(), send.clientMessageId())
+                    || !Objects.equals(item.conversationId(), send.conversationId())) {
+                throw new SQLException("Outbox envelope does not match send command");
+            }
+            return send;
+        } catch (RuntimeException malformed) {
+            throw new SQLException("Malformed outbox send command", malformed);
+        }
+    }
+
+    private static boolean matchesMessage(StoredMessage msg, SendMessageCommand send) {
+        return msg.messageId().equals(send.messageId())
+                && msg.conversationId().equals(send.conversationId())
+                && Objects.equals(msg.senderId(), send.callerUserId())
+                && Objects.equals(msg.content(), send.content())
+                && Objects.equals(msg.attachmentId(), send.attachment() == null ? null : send.attachment().attachmentId())
+                && Objects.equals(msg.attachmentName(), send.attachment() == null ? null : send.attachment().fileName())
+                && msg.attachmentSize() == (send.attachment() == null ? 0 : send.attachment().sizeBytes());
+    }
+
+    private static boolean sameCommand(OutboxItem a, OutboxItem b) {
+        return a.clientMessageId().equals(b.clientMessageId())
+                && a.commandType() == b.commandType()
+                && Objects.equals(a.conversationId(), b.conversationId())
+                && Arrays.equals(a.payload(), b.payload());
+    }
+
+    private Optional<StoredMessage> messageById(UUID id) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement("SELECT * FROM messages WHERE message_id = ?")) {
+            ps.setString(1, id.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapMessage(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    private Optional<OutboxItem> outboxById(String id) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement("SELECT * FROM outbox WHERE client_message_id = ?")) {
+            ps.setString(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return Optional.empty();
+                String conv = rs.getString("conversation_id");
+                return Optional.of(new OutboxItem(id, CommandType.valueOf(rs.getString("command_type")),
+                        conv == null ? null : UUID.fromString(conv), rs.getBytes("payload"),
+                        rs.getLong("created_at"), rs.getInt("retry_count")));
+            }
+        }
+    }
+
+    /**
+     * Persist both the local tentative message and the immutable command before
+     * any caller reports acceptance or sends it to the server.
+     */
+    public synchronized void persistPendingMessage(StoredMessage msg, OutboxItem item) throws SQLException {
+        SendMessageCommand send = decodeSend(item);
+        if (msg.status() != MessageDeliveryStatus.PENDING_OUTBOX || msg.seqNumber() != 0
+                || !matchesMessage(msg, send)) {
+            throw new SQLException("Tentative message does not match outbox command");
+        }
+        transaction(() -> {
+            var existingItem = outboxById(item.clientMessageId());
+            var existingMessage = messageById(msg.messageId());
+            if (existingItem.isPresent()) {
+                if (!sameCommand(existingItem.get(), item) || existingMessage.isEmpty()
+                        || !matchesMessage(existingMessage.get(), send)) {
+                    throw new SQLException("Conflicting pending message identity");
+                }
+                return; // An exact retry must not reset status or replace payload.
+            }
+            if (existingMessage.isPresent()) {
+                throw new SQLException("Message identity already exists");
+            }
+            saveMessage(msg);
+            enqueueOutbox(item);
+        });
+    }
+
+    /**
+     * Validate a queued message against its exact stored envelope and local
+     * record before attempting a background send. A settled item is skipped.
+     */
+    public synchronized boolean isCurrentQueuedMessage(OutboxItem item) throws SQLException {
+        SendMessageCommand send = decodeSend(item);
+        var existing = outboxById(item.clientMessageId());
+        if (existing.isEmpty()) return false;
+        if (!sameCommand(existing.get(), item)) {
+            throw new SQLException("Outbox command changed");
+        }
+        if (messageById(send.messageId()).filter(msg -> matchesMessage(msg, send)).isEmpty()) {
+            throw new SQLException("Outbox command has no matching message");
+        }
+        return true;
+    }
+
+    /**
+     * Apply an authoritative command result and consume its exact outbox record
+     * in one transaction. An already consumed result is an idempotent no-op.
+     */
+    public synchronized void resolveQueuedMessage(OutboxItem item, boolean accepted) throws SQLException {
+        SendMessageCommand send = decodeSend(item);
+        transaction(() -> {
+            var existing = outboxById(item.clientMessageId());
+            if (existing.isEmpty()) return;
+            if (!sameCommand(existing.get(), item)) {
+                throw new SQLException("Outbox command changed before resolution");
+            }
+            StoredMessage msg = messageById(send.messageId()).orElseThrow(
+                    () -> new SQLException("Outbox command has no matching message"));
+            if (!matchesMessage(msg, send)) {
+                throw new SQLException("Outbox command does not match message");
+            }
+            // A delivered/read event may already have raced ahead of the ACK.
+            if (msg.status() == MessageDeliveryStatus.PENDING_OUTBOX
+                    || (accepted && msg.status() == MessageDeliveryStatus.FAILED)) {
+                updateMessageStatus(msg.messageId(), accepted
+                        ? MessageDeliveryStatus.COMMITTED : MessageDeliveryStatus.FAILED);
+            }
+            removeOutbox(item.clientMessageId());
+        });
+    }
+
 
     public synchronized void enqueueOutbox(OutboxItem item) throws SQLException {
         String sql = """
