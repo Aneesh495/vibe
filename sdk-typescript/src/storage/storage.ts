@@ -108,7 +108,8 @@ export class VibeClientStorage {
     this.loadOutbox();
   }
 
-  public get outboxDurable(): boolean { return this.durable; }
+  public get outboxDurable(): boolean { return this.durable && this.sharedPersistenceAvailable; }
+  public get pendingOutboxCount(): number { return this.outbox.length; }
 
   private get sharedPersistenceAvailable(): boolean {
     return this.storagePrefix !== null &&
@@ -174,7 +175,22 @@ export class VibeClientStorage {
   }
 
   public async refreshSharedOutbox(): Promise<boolean> {
-    return this.withOutboxLock('mutation', locked => locked && this.refreshOutbox());
+    return this.withOutboxLock('mutation', locked => {
+      if (!locked) { this.durable=false; return false; }
+      return this.refreshOutbox();
+    });
+  }
+
+  /**
+   * Retry persistence of the current queue only. Take the same mutation lock
+   * and fresh snapshot as enqueue/settle; never write a stale durable image.
+   * The exact command payloads and identities survive quota recovery.
+   */
+  public async retrySharedOutboxPersistence(): Promise<boolean> {
+    return this.withOutboxLock('mutation', locked => {
+      if (!locked || !this.refreshOutbox()) { this.durable=false; return false; }
+      return this.saveOutbox();
+    });
   }
 
   public async enqueueSharedOutbox(item: OutboxItem): Promise<boolean> {

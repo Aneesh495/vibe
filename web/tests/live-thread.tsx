@@ -1,17 +1,29 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { ConversationType, MessageDeliveryStatus, VibeClient, type VibeEventMap, Frame, FrameType, BufferUtil, decodeQueuedSend } from '@vibe/sdk';
+import { ConversationType, MessageDeliveryStatus, VibeClient, type VibeEventMap, Frame, FrameType, BufferUtil, decodeQueuedSend, VibeClientStorage } from '@vibe/sdk';
 import { App } from '../src/App';
 
 let signedIn: VibeClient | undefined;
 let held: { frame: Frame; resolve: (reply: Frame) => void } | undefined;
+let transportOpen=true;
+let quotaFailure=false;
+const prefix='vibe-live-thread-fixture:';
+const originalSet=Storage.prototype.setItem;
+Storage.prototype.setItem=function(key,value){
+  if(quotaFailure && key===prefix+'outbox-v1')throw new DOMException('fixture quota','QuotaExceededError');
+  return originalSet.call(this,key,value);
+};
+if(new URLSearchParams(location.search).get('durability')==='unsupported') {
+  Object.defineProperty(navigator,'locks',{value:undefined,configurable:true});
+}
 VibeClient.prototype.connect = function () {};
 VibeClient.prototype.login = async function () {
   signedIn = this;
   // Local authentication fixture; actual SDK send/outbox with a deferred result.
   Object.assign(this, {
     authenticatedUserId: 'reader', authReady: true,
-    transport: { isOpen: () => true, send: () => true },
+    activeStorage: new VibeClientStorage(prefix,'reader'),
+    transport: { isOpen: () => transportOpen, send: () => true },
     send(frame: Frame) { return new Promise<Frame>(resolve => { held={frame,resolve}; }); },
   });
   for (const [conversationId, title] of [['one', 'Example room'], ['two', 'Second room'], ['00000000-0000-4000-8000-000000000002','Actual room']]) {
@@ -24,6 +36,14 @@ VibeClient.prototype.login = async function () {
 
 let seq = 0n;
 Object.assign(window, {
+  fixtureOffline() {
+    if(!signedIn)throw new Error('Fixture has not authenticated');
+    transportOpen=false;
+    Object.assign(signedIn,{authReady:false});
+    signedIn.emit('stateChange','CLOSED');
+  },
+  fixtureQuota(fail:boolean){quotaFailure=fail;},
+  fixtureReloadPending(){return new VibeClientStorage(prefix,'reader').getPendingOutbox().length;},
   fixtureFinishSend() {
     if (!held) throw new Error('No pending transport response');
     const { frame, resolve } = held;
