@@ -239,6 +239,42 @@ class DeliveryEngineTest {
     }
 
     @Test
+    void reactionRemovalFansOutOnTheSameMonotonicConversationLane() throws Exception {
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        stateMachine.apply(new RegisterUserCommand(UUID.randomUUID(), 1L,
+                "u1", "d1", "c1", "u1", "h", "U1", "", ""));
+        stateMachine.apply(new RegisterUserCommand(UUID.randomUUID(), 1L,
+                "u2", "d2", "c2", "u2", "h", "U2", "", ""));
+        stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(), 1L,
+                "u1", "d1", "create", conv, ConversationType.GROUP, "Reaction", List.of("u1","u2")));
+        var peer = new MockTransportConnection();
+        engine.sessionRegistry().registerSession(new UserSession("u2", "d2", peer));
+        var sent = stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 2L,
+                "u1", "d1", "msg", message, conv, "message", null));
+        engine.dispatchDomainEvent(sent.event());
+        var added = stateMachine.apply(new com.vibe.domain.command.AddReactionCommand(UUID.randomUUID(), 3L,
+                "u1", "d1", "react", message, conv, "👍"));
+        engine.dispatchDomainEvent(added.event());
+        var removed = stateMachine.apply(new com.vibe.domain.command.RemoveReactionCommand(UUID.randomUUID(), 4L,
+                "u1", "d1", "unreact", message, conv, "👍"));
+        assertThat(removed.event()).isNotNull();
+        engine.dispatchDomainEvent(removed.event());
+        for (int i = 1; i <= 3; i++) {
+            Frame frame = peer.pollFrame(2, TimeUnit.SECONDS);
+            assertThat(frame).isNotNull();
+            var event = ConversationEventPayload.decode(frame.payload().duplicate());
+            assertThat(event.seqNumber()).isEqualTo(i);
+            if (i == 3) {
+                assertThat(event.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_REMOVED);
+                var body = java.nio.ByteBuffer.wrap(event.payload());
+                assertThat(com.vibe.protocol.payload.PayloadCodecUtil.readUUID(body)).isEqualTo(message);
+                assertThat(com.vibe.protocol.payload.PayloadCodecUtil.readString(body)).isEqualTo("👍");
+                assertThat(body.hasRemaining()).isFalse();
+            }
+        }
+    }
+
+    @Test
     void testReplayConversationResumption() throws Exception {
         UUID convId = UUID.randomUUID();
         stateMachine.apply(new RegisterUserCommand(UUID.randomUUID(), System.currentTimeMillis(),
