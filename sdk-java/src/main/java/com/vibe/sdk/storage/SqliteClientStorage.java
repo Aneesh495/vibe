@@ -202,9 +202,11 @@ public final class SqliteClientStorage implements AutoCloseable {
 
     public synchronized List<StoredMessage> getMessages(UUID convId, int limit, long beforeSeq) throws SQLException {
         List<StoredMessage> list = new ArrayList<>();
+        // Local tentative rows have seq=0, not a historical server sequence.
+        // Include them at the newest edge only, with a stable local order.
         String sql = beforeSeq > 0
-                ? "SELECT * FROM messages WHERE conversation_id = ? AND seq_number < ? ORDER BY seq_number DESC LIMIT ?;"
-                : "SELECT * FROM messages WHERE conversation_id = ? ORDER BY seq_number DESC LIMIT ?;";
+                ? "SELECT * FROM messages WHERE conversation_id = ? AND seq_number > 0 AND seq_number < ? ORDER BY seq_number DESC LIMIT ?;"
+                : "SELECT * FROM messages WHERE conversation_id = ? ORDER BY (seq_number = 0) DESC, seq_number DESC, timestamp DESC, message_id DESC LIMIT ?;";
 
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, convId.toString());

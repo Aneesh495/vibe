@@ -285,4 +285,27 @@ class SqliteClientStorageTest {
             assertThat(db.getPendingOutbox()).isEmpty();
         }
     }
+
+    @Test
+    void latestMessagesPlaceTentativeRowsAfterCommittedHistoryWithoutPollutingCursorPages() throws Exception {
+        UUID conv = UUID.randomUUID();
+        storage.saveConversation(new StoredConversation(conv, ConversationType.GROUP, "Ordering", 100, 2, 0));
+        UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+        storage.saveMessage(new StoredMessage(first, conv, "u", 1, "first", 101,
+                MessageDeliveryStatus.COMMITTED, null, null, 0));
+        storage.saveMessage(new StoredMessage(second, conv, "u", 2, "second", 102,
+                MessageDeliveryStatus.COMMITTED, null, null, 0));
+        var pending1 = new SendMessageCommand(UUID.randomUUID(), 103L, "u", "device", "local-1",
+                UUID.randomUUID(), conv, "pending 1", null);
+        var pending2 = new SendMessageCommand(UUID.randomUUID(), 104L, "u", "device", "local-2",
+                UUID.randomUUID(), conv, "pending 2", null);
+        storage.persistPendingMessage(pending(pending1), outbox(pending1));
+        storage.persistPendingMessage(pending(pending2), outbox(pending2));
+        assertThat(storage.getMessages(conv, 10, 0)).extracting(StoredMessage::messageId)
+                .containsExactly(pending2.messageId(), pending1.messageId(), second, first);
+        assertThat(storage.getMessages(conv, 10, 2)).extracting(StoredMessage::messageId)
+                .containsExactly(first);
+        assertThat(storage.getMessages(conv, 1, 0)).extracting(StoredMessage::messageId)
+                .containsExactly(pending2.messageId());
+    }
 }
