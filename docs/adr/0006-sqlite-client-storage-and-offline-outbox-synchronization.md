@@ -90,7 +90,7 @@ only after the paired SQLite transaction succeeds. No command is sent
 until its original account session is authenticated. Other mutating APIs
 remain online-only.
 
-Direct command completions and outbox drains retain their original storage
+Other direct command completions and ordered outbox delivery retain their original storage
 handle. The drain verifies the encoded caller/device/command identity and
 checks the bound session before sending. The desktop cache models discard
 prior account selections and ignore scheduled refreshes from a different
@@ -162,8 +162,8 @@ statement. The key's foreign key cascades when its command is removed;
 retry updates do not insert another key. The drain sorts by this explicit
 local acceptance sequence, rather than by user-adjustable wall-clock time
 or a mutable implicit rowid. The sequence survives close, reopen, and
-VACUUM. It orders accepted pending records, not concurrent online sends
-or remote arrival time.
+VACUUM. It orders accepted pending records. The single delivery owner described
+below uses this order for both online submissions and offline replay.
 
 Migration creates the order table, assigns existing entries in their
 previous creation-time order with rowid as a deterministic tie breaker,
@@ -173,3 +173,42 @@ An established queue missing a sequence is not silently reconstructed:
 read and reopen fail closed and retain the original command bytes.
 Native SQLite regressions exercise clock rollback, ties, duplicate retry,
 removal, VACUUM, migration and the missing-order failure path.
+
+
+### Single delivery owner across online and offline submissions
+
+Online sends no longer bypass the durable queue. One SDK worker retrieves
+pending commands in the SQLite acceptance order and awaits the result of
+each head before publishing the next. It validates the original caller,
+device, command identity and matching local row. A local transaction failure
+cannot publish an item. A prospective online receipt future is registered
+before the local transaction, so a running worker cannot settle a newly
+visible row before its submitter has a receipt slot. Failed transactions
+discard those unpublished receipt slots. The receipt slot's atomic handoff
+ensures that a local deferral cannot replace an already claimed transport
+result even if a disconnect races publication of the acceptance wake. Local acceptance is still reported
+with sequence zero when delivery is deferred.
+
+The worker is bound to both the immutable account session and the current
+authentication generation. A disconnect, logout or new authentication
+invalidates the old generation; a stale worker cannot dispatch a command
+on the newly authenticated socket. On uncertainty, connection failure or
+local settlement failure, the exact durable head remains in place. The
+current authentication generation is blocked, and later queued online
+submissions receive only local acceptance. A new acceptance cannot
+unblock the unresolved head. A fresh authentication triggers the
+ordered recovery, including when its notification races the previous
+worker's release. Terminal domain rejection consumes the head and permits
+the next item. For an authoritative result whose local settlement fails,
+the submitter still receives that result, but the queued head blocks later
+dispatch until reconciliation. Receipt continuations are completed away
+from the worker so application code cannot block it by submitting another
+message and awaiting its result.
+
+The TCP fixture withholds the real first receipt while the independent
+request relay observes whether any second send is emitted. It also
+substitutes an uncertain response after a real commit and verifies that a
+new accepted message remains local, followed by exact-byte head replay and
+then tail delivery after reauthentication. These properties apply to a
+single SDK instance and account/device store. They are not a cross-process
+lease, distributed FIFO guarantee, or general exactly-once claim.
