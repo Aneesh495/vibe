@@ -207,6 +207,55 @@ class DomainStateMachineTest {
         assertThat(restored.getMessages(first, 1, 20)).hasSize(3);
     }
 
+
+    @Test
+    void crossConversationReplyDoesNotAllocateSequence() {
+        registerTestUser("reply-user", "user-reply");
+        UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+        createReplyGroup(first); createReplyGroup(second);
+        UUID foreign = UUID.randomUUID();
+        assertThat(stateMachine.apply(replyCommand("foreign", foreign, second, null)).isSuccess()).isTrue();
+        var cross = stateMachine.apply(replyCommand("cross", UUID.randomUUID(), first, foreign));
+        assertThat(cross.errorCode()).isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND);
+        assertThat(stateMachine.getMessages(first, 1, 20)).isEmpty();
+        assertThat(stateMachine.apply(replyCommand("first", UUID.randomUUID(), first, null)).assignedSeq()).isEqualTo(1);
+    }
+
+    @Test
+    void retryWithDifferentReplyTargetIsNotAnIdempotentReplay() {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = UUID.randomUUID();
+        createReplyGroup(conv);
+        UUID parent = UUID.randomUUID(), sibling = UUID.randomUUID(), reply = UUID.randomUUID();
+        stateMachine.apply(replyCommand("parent", parent, conv, null));
+        stateMachine.apply(replyCommand("sibling", sibling, conv, null));
+        var original = replyCommand("reply", reply, conv, parent);
+        assertThat(stateMachine.apply(original).assignedSeq()).isEqualTo(3);
+        assertThat(stateMachine.apply(replyCommand("reply", reply, conv, sibling)).errorCode())
+                .isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(stateMachine.apply(original).assignedSeq()).isEqualTo(3);
+        assertThat(stateMachine.getMessages(conv, 1, 20)).hasSize(3);
+    }
+
+    @Test
+    void freshClientKeyCannotOverwriteExistingMessageIdentity() {
+        registerTestUser("reply-user", "user-reply");
+        UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+        createReplyGroup(first); createReplyGroup(second);
+        UUID message = UUID.randomUUID();
+        stateMachine.apply(replyCommand("original", message, first, null));
+        var reused = stateMachine.apply(replyCommand("new-key", message, second, null));
+        assertThat(reused.errorCode()).isEqualTo(ErrorCode.DOMAIN_INVALID_INPUT);
+        assertThat(stateMachine.getMessages(first, 1, 20)).hasSize(1);
+        assertThat(stateMachine.getMessages(second, 1, 20)).isEmpty();
+    }
+
+    private void createReplyGroup(UUID conv) {
+        assertThat(stateMachine.apply(new CreateConversationCommand(
+                UUID.randomUUID(), 10L, "user-reply", "device", "create-" + conv,
+                conv, ConversationType.GROUP, "Reply group", List.of("user-reply"))).isSuccess()).isTrue();
+    }
+
     private SendMessageCommand replyCommand(String key, UUID id, UUID conversation, UUID target) {
         return new SendMessageCommand(UUID.randomUUID(), 11L, "user-reply", "device", key,
                 id, conversation, "Reply fixture", null, target);
