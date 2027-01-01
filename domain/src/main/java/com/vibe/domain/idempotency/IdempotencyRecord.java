@@ -12,8 +12,15 @@ public record IdempotencyRecord(
         UUID eventId,
         int contentHash,
         byte[] resultPayload,
-        long timestamp
+        long timestamp,
+        String semanticFingerprint
 ) {
+
+    // Historical snapshots and callers may lack the semantic fingerprint.
+    public IdempotencyRecord(IdempotencyKey key, long assignedSeq, UUID eventId, int contentHash,
+            byte[] resultPayload, long timestamp) {
+        this(key, assignedSeq, eventId, contentHash, resultPayload, timestamp, null);
+    }
 
     public IdempotencyRecord {
         Objects.requireNonNull(key, "key must not be null");

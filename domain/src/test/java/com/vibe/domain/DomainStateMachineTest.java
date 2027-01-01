@@ -391,6 +391,26 @@ class DomainStateMachineTest {
         assertThat(stateMachine.getMessages(conv, 1, 10).get(0).attachment()).isEqualTo(first);
     }
 
+    @Test
+    void historicalSnapshotWithoutSemanticReceiptFailsClosed() throws Exception {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        createReplyGroup(conv);
+        var original = replyCommand("legacy", message, conv, null);
+        assertThat(stateMachine.apply(original).assignedSeq()).isEqualTo(1);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var tree = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(stateMachine));
+        for (var record : tree.get("idempotencyRecords")) {
+            ((com.fasterxml.jackson.databind.node.ObjectNode) record).remove("semanticFingerprint");
+        }
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(tree)));
+        assertThat(restored.apply(original).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(restored.getConversation(conv).currentSeq()).isEqualTo(1);
+        assertThat(restored.getMessages(conv, 1, 10)).hasSize(1);
+        assertThat(restored.apply(replyCommand("new", UUID.randomUUID(), conv, null)).assignedSeq()).isEqualTo(2);
+    }
+
     private void createReplyGroup(UUID conv) {
         assertThat(stateMachine.apply(new CreateConversationCommand(
                 UUID.randomUUID(), 10L, "user-reply", "device", "create-" + conv,

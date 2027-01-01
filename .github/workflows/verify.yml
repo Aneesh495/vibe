@@ -14,8 +14,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Reproduce exact domain receipt identity before the full suite
-        run: ./gradlew :domain:test --tests 'com.vibe.domain.DomainStateMachineTest'
       - run: make verify
       - uses: actions/upload-artifact@v4
         with:
