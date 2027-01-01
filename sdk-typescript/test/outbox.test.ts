@@ -204,13 +204,16 @@ test('damaged conversation cache and malformed/foreign records do not discard th
   assert.equal(restored[0].status, MessageDeliveryStatus.PENDING_OUTBOX);
 });
 
-function deliveredEvent(messageId: string, clientId: string, content: string, seq = 42n): Frame {
+function deliveredEvent(messageId: string, clientId: string, content: string, seq = 42n, replyTo?: string, badFlag = false): Frame {
   const body = new ArrayBuffer(16 + BufferUtil.stringByteLength(clientId) +
-    BufferUtil.stringByteLength(content) + 2);
+    BufferUtil.stringByteLength(content) + 2 + (replyTo ? 16 : 0));
   const view = new DataView(body);
   let offset = BufferUtil.writeUUID(view, 0, messageId);
   offset = BufferUtil.writeString(view, offset, clientId);
-  BufferUtil.writeString(view, offset, content);
+  offset = BufferUtil.writeString(view, offset, content);
+  view.setUint8(offset++, 0);
+  view.setUint8(offset++, badFlag ? 2 : replyTo ? 1 : 0);
+  if (replyTo) BufferUtil.writeUUID(view, offset, replyTo);
   const payload = new Uint8Array(body);
   const bytes = new ArrayBuffer(16 + 8 + 16 + 2 + BufferUtil.stringByteLength('alice') +
     8 + BufferUtil.bytesLength(payload));
@@ -921,4 +924,60 @@ test('initial negotiation rejects malformed correlation and a bounded timeout',a
   h.transport.open=true;h.setReply(()=>new Promise(()=>{}));transition('OPEN');
   await assert.rejects(h.sdk.waitForHandshake(5),/handshake timed out/i);
   assert.equal(h.sdk.isHandshakeReady,false);
+});
+
+const replyTarget = '12345678-1234-4567-89ab-1234567890ab';
+test('reply target follows the exact Java wire, survives offline reload and commits unchanged', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  h.transport.open = false;
+  const id = await h.sdk.sendMessage(conversation, 'reply', {replyToMessageId: replyTarget} as any);
+  const pending = h.sdk.storage.getPendingOutbox()[0];
+  const expectedTail = [0,1,0x12,0x34,0x56,0x78,0x12,0x34,0x45,0x67,0x89,0xab,0x12,0x34,0x56,0x78,0x90,0xab];
+  assert.deepEqual(Array.from(pending.payload.slice(-18)), expectedTail);
+  assert.equal((decodeQueuedSend(pending, 'alice') as any).replyToMessageId, replyTarget);
+  assert.equal(h.sdk.storage.getMessages(conversation)[0].replyToMessageId, replyTarget);
+  const next = harness('alice');
+  next.transport.open = false;
+  await next.sdk.login('alice', 'synthetic');
+  assert.deepEqual(next.sdk.storage.getPendingOutbox()[0].payload, pending.payload);
+  assert.equal(next.sdk.storage.getMessages(conversation).find(m => m.messageId === id)?.replyToMessageId, replyTarget);
+  next.transport.open = true;
+  await (next.sdk as any).drainOutbox();
+  assert.deepEqual(next.commands[0].payload, pending.payload);
+  assert.equal(next.sdk.storage.getMessages(conversation).find(m => m.messageId === id)?.replyToMessageId, replyTarget);
+});
+test('reply delivery retains the authoritative target before or after the receipt', async () => {
+  for (const eventFirst of [false, true]) {
+    installStorage();
+    const h = harness('alice');
+    await h.sdk.login('alice', 'synthetic');
+    let finish!: (frame: Frame) => void;
+    h.setReply(() => new Promise(resolve => { finish = resolve; }));
+    const sending = h.sdk.sendMessage(conversation, 'reply', {replyToMessageId: replyTarget} as any);
+    await tick();
+    const pending = h.sdk.storage.getPendingOutbox()[0];
+    const decoded = decodeQueuedSend(pending, 'alice');
+    const event = deliveredEvent(decoded.messageId, pending.clientMessageId, decoded.content, 42n, replyTarget);
+    if (eventFirst) (h.sdk as any).handleIncomingFrame(event);
+    finish(success(h.commands[0],42n));
+    await sending;
+    if (!eventFirst) (h.sdk as any).handleIncomingFrame(event);
+    const row = h.sdk.storage.getMessages(conversation)[0];
+    assert.equal(row.replyToMessageId, replyTarget);
+    assert.equal(row.status, MessageDeliveryStatus.DELIVERED);
+    assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
+  }
+});
+test('invalid reply presence flag does not create or acknowledge a delivered row', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  let acks = 0;
+  h.transport.send = () => { acks++; return true; };
+  const id = '00000000-0000-4000-8000-000000000099';
+  (h.sdk as any).handleIncomingFrame(deliveredEvent(id, 'bad', 'invalid flag', 42n, undefined, true));
+  assert.equal(h.sdk.storage.getMessages(conversation).length, 0);
+  assert.equal(acks, 0);
 });
