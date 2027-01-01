@@ -614,3 +614,62 @@ test('an uncertain browser head blocks new sends until a fresh authenticated gen
     assert.deepEqual(h.sdk.storage.getPendingOutbox(), []);
   }
 });
+
+test('same-account browser instances never overwrite distinct queued sends', async () => {
+  installStorage();
+  const a = harness('alice'), b = harness('alice');
+  a.transport.open = b.transport.open = false;
+  await Promise.all([a.sdk.login('alice','synthetic'), b.sdk.login('alice','synthetic')]);
+  await Promise.all([a.sdk.sendMessage(conversation,'first'), b.sdk.sendMessage(conversation,'second')]);
+  const reopened = harness('alice');
+  reopened.transport.open = false;
+  await reopened.sdk.login('alice','synthetic');
+  const contents = reopened.sdk.storage.getPendingOutbox().map(row => decodeQueuedSend(row,'alice').content).sort();
+  assert.deepEqual(contents,['first','second']);
+});
+
+test('a stale browser cannot resurrect an already settled command while appending', async () => {
+  installStorage();
+  const a = harness('alice'), b = harness('alice');
+  a.transport.open = false;
+  await a.sdk.login('alice','synthetic');
+  await a.sdk.sendMessage(conversation,'settled');
+  b.transport.open = false;
+  await b.sdk.login('alice','synthetic');
+  assert.equal(b.sdk.storage.getPendingOutbox().length,1);
+  a.transport.open = true;
+  await (a.sdk as unknown as {drainOutbox():Promise<void>}).drainOutbox();
+  assert.equal(a.commands.length,1);
+  await b.sdk.sendMessage(conversation,'newer');
+  const reopened = harness('alice');
+  reopened.transport.open = false;
+  await reopened.sdk.login('alice','synthetic');
+  assert.deepEqual(reopened.sdk.storage.getPendingOutbox().map(row=>decodeQueuedSend(row,'alice').content),['newer']);
+});
+
+test('same-account concurrent drains serialize the real command across browser instances', async () => {
+  installStorage();
+  const a = harness('alice'), b = harness('alice');
+  a.transport.open = false;
+  await a.sdk.login('alice','synthetic');
+  await a.sdk.sendMessage(conversation,'single-head');
+  b.transport.open = false;
+  await b.sdk.login('alice','synthetic');
+  a.transport.open = b.transport.open = true;
+  let resolve: ((frame: Frame)=>void)|undefined;
+  a.setReply(frame=>new Promise<Frame>(done=>{resolve=done;}));
+  const da=(a.sdk as unknown as {drainOutbox():Promise<void>}).drainOutbox();
+  await tick();
+  const db=(b.sdk as unknown as {drainOutbox():Promise<void>}).drainOutbox();
+  await tick();
+  const simultaneous = a.commands.length+b.commands.length;
+  assert.ok(resolve);
+  resolve(success(a.commands[0]));
+  await Promise.all([da,db]);
+  assert.equal(simultaneous,1);
+  assert.equal(a.commands.length+b.commands.length,1);
+  const reopened=harness('alice');
+  reopened.transport.open=false;
+  await reopened.sdk.login('alice','synthetic');
+  assert.deepEqual(reopened.sdk.storage.getPendingOutbox(),[]);
+});
