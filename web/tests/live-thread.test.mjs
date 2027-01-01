@@ -501,3 +501,65 @@ test('HTTPS login refuses insecure or credential-bearing URLs before connecting 
     assert.deepEqual(await another.evaluate(()=>window.fixtureInitialEndpoints()),['wss://relay.example:8443/ws']);
   }finally{await browser?.close();await server?.close();await rm(directory,{recursive:true,force:true});}
 });
+
+
+test('reaction controls send explicit live commands and display only confirmed state',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen(); const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const room='00000000-0000-4000-8000-000000000002';
+    const id=await page.evaluate(room=>window.fixtureReceive(room,'reaction parent'),room);
+    await page.getByText('reaction parent',{exact:true}).waitFor();
+    const quick=page.getByRole('button',{name:'👍',exact:true});
+    await quick.click();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend(),undefined,{timeout:3000});
+    assert.deepEqual(await page.evaluate(()=>window.fixturePendingReaction()),{type:0x33,conversationId:room,messageId:id,emoji:'👍'});
+    assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
+    assert.equal(await quick.isDisabled(),true);
+    await page.evaluate(()=>window.fixtureFinishReaction(true,20));
+    const pill=page.getByTitle('Reaction 👍 (1)');
+    await pill.waitFor();
+    assert.equal(await quick.getAttribute('aria-pressed'),'true');
+    await pill.click();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend());
+    assert.equal((await page.evaluate(()=>window.fixturePendingReaction())).type,0x34);
+    await page.evaluate(()=>window.fixtureFinishReaction(true,21));
+    await pill.waitFor({state:'detached'});
+    assert.equal(await quick.getAttribute('aria-pressed'),'false');
+    await page.evaluate(([room,id])=>window.fixtureReceiveReaction(room,id,true,25),[room,id]);
+    await pill.waitFor();
+    assert.equal(await quick.getAttribute('aria-pressed'),'false'); // another actor
+    await quick.click();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend());
+    await page.evaluate(()=>window.fixtureFinishReaction(false,0));
+    await page.getByRole('alert',{name:'Reaction not confirmed'}).waitFor();
+    assert.equal(await quick.getAttribute('aria-pressed'),'false');
+    assert.equal(await pill.count(),1);
+  }finally{await browser?.close();await server.close();}
+});
+
+test('a pending reaction stays scoped to its original conversation',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen(); const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const room='00000000-0000-4000-8000-000000000002';
+    await page.evaluate(room=>window.fixtureReceive(room,'scope parent'),room);
+    await page.getByText('scope parent',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'👍',exact:true}).click();
+    await page.waitForFunction(()=>window.fixtureHasPendingSend(),undefined,{timeout:3000});
+    await page.getByText('Second room',{exact:true}).click();
+    await page.evaluate(()=>window.fixtureFinishReaction(false,0));
+    assert.equal(await page.getByRole('alert',{name:'Reaction not confirmed'}).count(),0);
+    await page.getByText('Actual room',{exact:true}).click();
+    await page.getByRole('alert',{name:'Reaction not confirmed'}).waitFor();
+    assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
+  }finally{await browser?.close();await server.close();}
+});
