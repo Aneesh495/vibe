@@ -539,6 +539,9 @@ test('reaction controls send explicit live commands and display only confirmed s
     await page.getByRole('alert',{name:'Reaction not confirmed'}).waitFor();
     assert.equal(await quick.getAttribute('aria-pressed'),'false');
     assert.equal(await pill.count(),1);
+    await page.evaluate(()=>window.fixtureOffline());
+    await page.waitForFunction(()=>document.querySelector('button[title="Reaction requires a live committed message"]')?.disabled===true);
+    assert.equal(await quick.isDisabled(),true);
   }finally{await browser?.close();await server.close();}
 });
 

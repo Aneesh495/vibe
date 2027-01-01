@@ -23,9 +23,12 @@ interface ComposerDraft {
   rejectedText: string | null;
   reply: StagedReply | null;
   rejectedReply: StagedReply | null;
+  reactionPending: Set<string>;
+  reactionError: string | null;
 }
 const newDraft = (): ComposerDraft => ({
   text: '', revision: 0, sending: false, error: null, rejectedText: null, reply: null, rejectedReply: null,
+  reactionPending: new Set(), reactionError: null,
 });
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '🎉', '🔥', '🚀'];
@@ -47,6 +50,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [stagedAttachment, setStagedAttachment] = useState<{ name: string; size: number } | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [reactionPending, setReactionPending] = useState<Set<string>>(new Set());
+  const [reactionError, setReactionError] = useState<string | null>(null);
+  const [reactionOnline, setReactionOnline] = useState(client.isTransportOpen && client.isSessionAuthenticated);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -60,6 +66,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     setRejectedText(draft?.rejectedText ?? null);
     setStagedReply(draft?.reply ?? null);
     setRejectedReply(draft?.rejectedReply ?? null);
+    setReactionPending(new Set(draft?.reactionPending));
+    setReactionError(draft?.reactionError ?? null);
   };
   const editDraft = (text: string) => {
     const draft = scope.current.draft;
@@ -86,6 +94,17 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const canReply = (msg: StoredMessage) => msg.seqNumber > 0n &&
     (msg.status === MessageDeliveryStatus.COMMITTED || msg.status === MessageDeliveryStatus.DELIVERED || msg.status === MessageDeliveryStatus.READ) &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(msg.messageId);
+  const reactionKey = (messageId: string, emoji: string) => JSON.stringify([messageId, emoji]);
+  const canReact = (msg: StoredMessage) => reactionOnline && canReply(msg) &&
+    !!conversation && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversation.conversationId);
+  useLayoutEffect(() => {
+    const refresh = () => setReactionOnline(client.isTransportOpen && client.isSessionAuthenticated);
+    refresh();
+    const offState = client.on('stateChange', refresh);
+    const offAuth = client.on('authenticated', refresh);
+    const offRequired = client.on('authenticationRequired', refresh);
+    return () => {offState(); offAuth(); offRequired();};
+  }, [client, currentUserId]);
   useLayoutEffect(() => {
     if (draftStore.current.client !== client || draftStore.current.currentUserId !== currentUserId) {
       draftStore.current = {client, currentUserId, entries: new Map()};
@@ -129,7 +148,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     const offMessage = client.on('message', event => refresh(event.conversationId));
     const offQueued = client.on('outboxQueued', refresh);
     const offReceipt = client.on('outboxSettled', refresh);
-    return () => { offMessage(); offQueued(); offReceipt(); };
+    const offReaction = client.on('reaction', refresh);
+    return () => { offMessage(); offQueued(); offReceipt(); offReaction(); };
   }, [client, conversation?.conversationId, currentUserId]);
 
   const handleSend = async (e?: React.FormEvent) => {
@@ -183,19 +203,30 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   };
 
-  const handleAddReaction = (messageId: string, emoji: string) => {
-    setMessages(prev => prev.map(m => {
-      if (m.messageId !== messageId) return m;
-      const currentReactions = { ...(m.reactions || {}) };
-      const users = currentReactions[emoji] || [];
-      if (users.includes(currentUserId)) {
-        currentReactions[emoji] = users.filter(u => u !== currentUserId);
-        if (currentReactions[emoji].length === 0) delete currentReactions[emoji];
-      } else {
-        currentReactions[emoji] = [...users, currentUserId];
+  const handleAddReaction = async (messageId: string, emoji: string) => {
+    const draft = scope.current.draft;
+    const conversationId = scope.current.conversationId;
+    if (!draft || !conversationId || !client.isTransportOpen || !client.isSessionAuthenticated) return;
+    const target = client.storage.getMessages(conversationId).find(msg => msg.messageId === messageId);
+    if (!target || !canReact(target)) return;
+    const key = reactionKey(messageId, emoji);
+    if (draft.reactionPending.has(key)) return;
+    const users = Object.entries(target.reactions ?? {}).find(([value]) => value === emoji)?.[1] ?? [];
+    draft.reactionPending.add(key);
+    draft.reactionError = null;
+    renderDraft(draft);
+    try {
+      if (users.includes(currentUserId)) await client.removeReaction(conversationId, messageId, emoji);
+      else await client.addReaction(conversationId, messageId, emoji);
+    } catch {
+      draft.reactionError = 'Reaction was not confirmed. Check the connection and try again.';
+    } finally {
+      draft.reactionPending.delete(key);
+      if (scope.current.draft === draft) {
+        renderDraft(draft);
+        loadMessages();
       }
-      return { ...m, reactions: currentReactions };
-    }));
+    }
   };
 
   const handleFileDrop = (e: React.DragEvent) => {
@@ -384,7 +415,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 {QUICK_EMOJIS.slice(0, 3).map(emoji => (
                   <button
                     key={emoji}
-                    onClick={() => handleAddReaction(msg.messageId, emoji)}
+                    disabled={!canReact(msg) || reactionPending.has(reactionKey(msg.messageId, emoji))}
+                    aria-pressed={msg.reactions?.[emoji]?.includes(currentUserId) ?? false}
+                    title={canReact(msg) ? `React with ${emoji}` : 'Reaction requires a live committed message'}
+                    onClick={() => void handleAddReaction(msg.messageId, emoji)}
                     style={{
                       background: 'transparent', border: 'none', fontSize: 11,
                       cursor: 'pointer', padding: '0 2px', opacity: 0.6
@@ -401,7 +435,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   {Object.entries(msg.reactions).map(([emoji, users]) => (
                     <button
                       key={emoji}
-                      onClick={() => handleAddReaction(msg.messageId, emoji)}
+                      disabled={!canReact(msg) || reactionPending.has(reactionKey(msg.messageId, emoji))}
+                      aria-pressed={users.includes(currentUserId)}
+                      title={`Reaction ${emoji} (${users.length})`}
+                      onClick={() => void handleAddReaction(msg.messageId, emoji)}
                       style={{
                         background: users.includes(currentUserId) ? 'rgba(99, 102, 241, 0.25)' : 'var(--bg-secondary)',
                         border: '1px solid ' + (users.includes(currentUserId) ? 'var(--accent-primary)' : 'var(--border-color)'),
@@ -420,6 +457,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         })}
         <div ref={bottomRef} />
       </div>
+
+      {reactionError && <div role="alert" aria-label="Reaction not confirmed" style={{
+        padding: '6px 16px', color: 'var(--text-primary)', background: 'var(--bg-secondary)', fontSize: 12,
+      }}>{reactionError}</div>}
 
       {/* Input container */}
       <div style={{
