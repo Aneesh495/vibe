@@ -1,0 +1,9 @@
+# Initial browser handshake and credential admission
+
+Opening a TCP/WebSocket transport and negotiating the Vibe protocol are distinct operations. The former 600 ms delay could expire while a HANDSHAKE_ACK remained outstanding, so the initial browser login or register path might send credentials before protocol negotiation. It also left an unsuccessful client eligible for background reconnect.
+
+The SDK exposes a bounded wait for a matching accepted handshake on the current authentication generation and open socket. A matching ACK resolves the wait, and a wrong frame/correlation or failed request rejects it; socket close and timeout reject as well. An ACK from an older generation cannot complete a newer wait. A caller that subscribes after the handshake completes uses the already-ready fast path. Each wait removes all of its subscriptions and timer when it resolves or rejects.
+
+The browser creates a client, connects, awaits negotiation, then initiates exactly one login/registration. Failed negotiation or authentication closes the unadopted client, releasing its heartbeat and reconnect lifecycle. Successful authentication transfers the client to the application. This is the initial browser admission path; existing direct SDK login behavior and same-account reconnect semantics remain distinct.
+
+Native SDK tests cover correlated ACK, already-ready wait, stale ACK after a close, mismatched correlation and bounded timeout. Chromium holds the actual SDK handshake longer than 600 ms and checks that login and registration have not started. On rejection, it checks no credential operation, exactly one close, and a successful new attempt. The transport fixture is synthetic; no real server or credentials are involved. The old browser baseline invoked login once while the ACK was still held and showed no negotiation failure feedback.

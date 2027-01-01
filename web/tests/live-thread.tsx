@@ -17,8 +17,32 @@ Storage.prototype.setItem=function(key,value){
 if(new URLSearchParams(location.search).get('durability')==='unsupported') {
   Object.defineProperty(navigator,'locks',{value:undefined,configurable:true});
 }
-VibeClient.prototype.connect = function () {};
+let initialMode=new URLSearchParams(location.search).get('handshake')??'immediate';
+let initialHandshake:{frame:Frame;resolve:(reply:Frame)=>void}|undefined;
+let initialLoginCalls=0,initialRegisterCalls=0,initialClosed=0;
+VibeClient.prototype.connect = function () {
+  const client=this;
+  transportOpen=true;
+  Object.assign(this,{
+    transport:{isOpen:()=>transportOpen,send:()=>true,close(){
+      transportOpen=false;initialClosed++;
+      (client as unknown as {handleStateChange(state:string):void}).handleStateChange('CLOSED');
+    }},
+    send(frame:Frame){
+      if(frame.header.type!==FrameType.HANDSHAKE)throw new Error('Unexpected initial fixture request');
+      if(initialMode==='held')return new Promise<Frame>(resolve=>{initialHandshake={frame,resolve};});
+      return Promise.resolve(Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,new Uint8Array()));
+    }
+  });
+  // Exercise the actual SDK handshake, not a synthetic 600 ms clock.
+  (this as unknown as {handleStateChange(state:string):void}).handleStateChange('OPEN');
+};
+VibeClient.prototype.register=async function(username,password){
+  initialRegisterCalls++;
+  return this.login(username,password);
+};
 VibeClient.prototype.login = async function () {
+  initialLoginCalls++;
   signedIn = this;
   // Local authentication fixture; actual SDK send/outbox with a deferred result.
   Object.assign(this, {
@@ -47,6 +71,15 @@ VibeClient.prototype.login = async function () {
 
 let seq = 0n;
 Object.assign(window, {
+  fixtureInitialCounts(){return {login:initialLoginCalls,register:initialRegisterCalls,closed:initialClosed};},
+  fixtureInitialPending(){return !!initialHandshake;},
+  fixtureCompleteInitial(valid:boolean){
+    if(!initialHandshake)throw new Error('No held handshake');
+    const {frame,resolve}=initialHandshake;initialHandshake=undefined;
+    resolve(Frame.create(valid?FrameType.HANDSHAKE_ACK:FrameType.ERROR,
+      frame.header.correlationId,new Uint8Array()));
+  },
+  fixtureImmediateInitial(){initialMode='immediate';},
   fixtureOffline() {
     if(!signedIn)throw new Error('Fixture has not authenticated');
     transportOpen=false;

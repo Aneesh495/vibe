@@ -328,3 +328,51 @@ test('unsupported staged metadata cannot silently submit a partial text message'
     assert.equal(await page.evaluate(()=>window.fixtureHasPendingSend()),false);
   }finally{await browser?.close();await server.close();}
 });
+
+test('initial login and registration wait for a correlated negotiated handshake',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen(); const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    for(const registration of [false,true]){
+      const page=await browser.newPage();
+      await page.goto('http://127.0.0.1:'+port+'/tests/live-thread.html?handshake=held');
+      if(registration)await page.getByRole('button',{name:"Don't have an account? Sign up"}).click();
+      await page.locator('form input').nth(2).fill('reader');
+      await page.locator('input[type=password]').fill('test-fixture-only');
+      await page.getByRole('button',{name:registration?'Create Account':'Sign In',exact:true}).click();
+      await page.waitForFunction(()=>window.fixtureInitialPending());
+      // Exceed the prior UI's arbitrary 600ms delay while the actual ACK is held.
+      await page.waitForTimeout(800);
+      assert.deepEqual(await page.evaluate(()=>window.fixtureInitialCounts()),{login:0,register:0,closed:0});
+      await page.evaluate(()=>window.fixtureCompleteInitial(true));
+      await page.getByText('Actual room',{exact:true}).waitFor({timeout:3000});
+      assert.deepEqual(await page.evaluate(()=>window.fixtureInitialCounts()),
+                       {login:1,register:registration?1:0,closed:0});
+      await page.close();
+    }
+  }finally{await browser?.close();await server.close();}
+});
+
+test('rejected initial handshake never sends credentials and closes the client before retry',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen(); const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await page.goto('http://127.0.0.1:'+port+'/tests/live-thread.html?handshake=held');
+    await page.locator('form input').nth(2).fill('reader');
+    await page.locator('input[type=password]').fill('test-fixture-only');
+    await page.getByRole('button',{name:'Sign In',exact:true}).click();
+    await page.waitForFunction(()=>window.fixtureInitialPending());
+    await page.evaluate(()=>window.fixtureCompleteInitial(false));
+    await page.getByText(/Connection error:.*handshake/i).waitFor({timeout:3000});
+    assert.deepEqual(await page.evaluate(()=>window.fixtureInitialCounts()),{login:0,register:0,closed:1});
+    await page.evaluate(()=>window.fixtureImmediateInitial());
+    await page.getByRole('button',{name:'Sign In',exact:true}).click();
+    await page.getByText('Actual room',{exact:true}).waitFor({timeout:3000});
+    assert.deepEqual(await page.evaluate(()=>window.fixtureInitialCounts()),{login:1,register:0,closed:1});
+  }finally{await browser?.close();await server.close();}
+});
