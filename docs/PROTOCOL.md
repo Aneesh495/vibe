@@ -123,11 +123,12 @@ stateDiagram-v2
 Errors are transmitted in the `ERROR` frame (`0x0F`) with a 16-bit categorized error code, human-readable UTF-8 message, and optional contextual payload.
 
 ### 5.1 Protocol Errors (`0x1000` - `0x1FFF`)
-- `0x1001`: `ERR_PROTOCOL_MALFORMED_HEADER`: Magic mismatch, header CRC failure, or truncated header.
+- `0x1001`: `ERR_PROTOCOL_MALFORMED_HEADER`: Magic mismatch or malformed/truncated header.
 - `0x1002`: `ERR_PROTOCOL_UNSUPPORTED_VERSION`: Version mismatch.
 - `0x1003`: `ERR_PROTOCOL_FRAME_TOO_LARGE`: Frame size exceeds maximum threshold.
 - `0x1004`: `ERR_PROTOCOL_INVALID_STATE`: Frame type disallowed in current connection state.
 - `0x1005`: `ERR_PROTOCOL_DECODING_FAILURE`: Payload does not conform to message schema.
+- `0x1006`: `ERR_PROTOCOL_CHECKSUM_MISMATCH`: Header CRC32C checksum mismatch.
 
 ### 5.2 Authorization Failures (`0x2000` - `0x2FFF`)
 - `0x2001`: `ERR_AUTH_INVALID_CREDENTIALS`: Incorrect username or password.
@@ -155,6 +156,12 @@ Errors are transmitted in the `ERROR` frame (`0x0F`) with a 16-bit categorized e
 - `0x5005`: `ERR_DOMAIN_NOT_A_MEMBER`: User is not a participant in target conversation.
 - `0x5006`: `ERR_DOMAIN_IDEMPOTENCY_CONFLICT`: `clientMessageId` reused with different content or parameters.
 - `0x5007`: `ERR_DOMAIN_MESSAGE_NOT_FOUND`: Target message ID for edit/reaction/deletion does not exist.
+- `0x5008`: `ERR_DOMAIN_INVALID_INPUT`: Invalid input or business constraint violation.
+
+### 5.6 Generic and SDK-local failures
+- `0xFFFF`: `UNKNOWN_ERROR`: Unknown internal error.
+
+The Java `com.vibe.protocol.ErrorCode` enum is the canonical registry. The TypeScript SDK exports the same names and wire values and preserves the received unsigned value when decoding. Earlier SDK versions assigned several names to incompatible numeric values (including swapped overload and durability ranges). Consumers should use symbolic names from the corrected enum, not persisted old numeric meanings. An unrecognized wire value must not be treated as a successful command or inferred to be terminal. Local storage unavailability is emitted as `ClientErrorCode.OUTBOX_STORAGE_UNAVAILABLE` (`-1`), which cannot be received as an unsigned 16-bit server code; it does not imply a server durability failure.
 
 ---
 

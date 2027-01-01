@@ -247,3 +247,16 @@ test('authoritative sequence promotion reorders an existing pending message', ()
   assert.deepEqual(storage.getMessages(conversation).map(m => m.messageId),
     ['later', 'earlier', 'pending']);
 });
+
+test('local storage unavailability is not reported as a remote wire error', async () => {
+  const local = installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  h.transport.open = false;
+  const errors: number[] = [];
+  h.sdk.on('error', code => errors.push(code));
+  local.fail = true;
+  await h.sdk.sendMessage(conversation, 'retain in memory');
+  assert.equal(h.sdk.storage.getPendingOutbox().length, 1);
+  assert.deepEqual(errors, [-1]);
+});
