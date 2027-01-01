@@ -144,3 +144,59 @@ test('separate Chromium tabs share durable outbox mutations through real Web Loc
     await server.close();
   }
 });
+
+async function signInAndOpenActual(page, url) {
+  await page.goto(url);
+  await page.locator('form input').nth(2).fill('reader');
+  await page.locator('input[type=password]').fill('test-fixture-only');
+  await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+  await page.getByText('Actual room',{exact:true}).click();
+}
+test('unsupported browser lock shows reload risk, not server rejection, for offline pending send', async () => {
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();
+    const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html?durability=unsupported');
+    await page.getByRole('alert',{name:'Outbox reload protection unavailable'}).waitFor({timeout:3000});
+    await page.evaluate(()=>window.fixtureOffline());
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('only in this tab'); await composer.press('Enter');
+    await page.getByText('only in this tab',{exact:true}).waitFor();
+    await page.getByRole('status',{name:'PENDING_OUTBOX'}).waitFor();
+    await page.getByText('1 pending · reload protection unavailable',{exact:true}).waitFor();
+    assert.equal(await page.getByText(/will commit upon reconnect/).count(),0);
+    assert.equal(await page.getByRole('status',{name:'FAILED'}).count(),0);
+    await page.getByRole('button',{name:'Retry storage'}).click();
+    await page.getByRole('alert',{name:'Outbox reload protection unavailable'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),0);
+  }finally{await browser?.close();await server.close();}
+});
+test('quota failure stays pending and retry persists original queue without transport',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();
+    const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    await page.evaluate(()=>{window.fixtureOffline();window.fixtureQuota(true);});
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('quota failed pending'); await composer.press('Enter');
+    await page.getByRole('alert',{name:'Outbox reload protection unavailable'}).waitFor();
+    await page.getByRole('status',{name:'PENDING_OUTBOX'}).waitFor();
+    await page.getByText('1 pending · reload protection unavailable',{exact:true}).waitFor();
+    await composer.fill('unsent draft');
+    await page.evaluate(()=>window.fixtureQuota(false));
+    await page.getByRole('button',{name:'Retry storage'}).click();
+    await page.getByText('1 pending · saved on this device',{exact:true}).waitFor({timeout:3000});
+    assert.equal(await page.getByRole('alert',{name:'Outbox reload protection unavailable'}).count(),0);
+    assert.equal(await page.getByRole('status',{name:'COMMITTED'}).count(),0);
+    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),1);
+    assert.equal(await composer.inputValue(),'unsent draft');
+  }finally{await browser?.close();await server.close();}
+});
