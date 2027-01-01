@@ -140,10 +140,22 @@ export class VibeClientStorage {
             conversationId: record.conversationId, payload: new Uint8Array(record.payload),
             createdAt: record.createdAt, retryCount: record.retryCount,
           };
-          this.validate(item);
+          const message = this.validate(item);
           if (seen.has(item.clientMessageId)) { invalid = true; continue; }
           seen.add(item.clientMessageId);
           this.outbox.push(item);
+          // A persisted command is the source of its optimistic message row.
+          // Restore it only after envelope/account/identity validation, before
+          // the authenticated storage is exposed to the browser.
+          this.saveMessage({
+            messageId: message.messageId,
+            conversationId: message.conversationId,
+            senderId: message.callerUserId,
+            seqNumber: 0n,
+            content: message.content,
+            timestamp: item.createdAt,
+            status: MessageDeliveryStatus.PENDING_OUTBOX,
+          });
         } catch { invalid = true; }
       }
       this.durable = !invalid;
@@ -152,13 +164,13 @@ export class VibeClientStorage {
     }
   }
 
-  private validate(item: OutboxItem): void {
+  private validate(item: OutboxItem): QueuedSend {
     if (typeof item.clientMessageId !== 'string' || !item.clientMessageId ||
         item.clientMessageId.length > 256 || typeof item.conversationId !== 'string' ||
         !Number.isSafeInteger(item.createdAt) || item.createdAt < 0 ||
         !Number.isSafeInteger(item.retryCount) || item.retryCount < 0 ||
         !(item.payload instanceof Uint8Array)) throw new Error('Invalid outbox record');
-    decodeQueuedSend(item, this.ownerId);
+    return decodeQueuedSend(item, this.ownerId);
   }
 
   private saveOutbox(): boolean {
