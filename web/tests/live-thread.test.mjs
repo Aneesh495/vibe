@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 test('an incoming message updates the open thread without clearing a draft', async () => {
   const server = await createServer({ server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
@@ -433,4 +437,67 @@ test('rejected initial handshake never sends credentials and closes the client b
     await page.getByText('Actual room',{exact:true}).waitFor({timeout:3000});
     assert.deepEqual(await page.evaluate(()=>window.fixtureInitialCounts()),{login:1,register:0,closed:1});
   }finally{await browser?.close();await server.close();}
+});
+
+async function fillCredentials(page) {
+  await page.locator('form input').nth(2).fill('reader');
+  await page.locator('input[type=password]').fill('test-fixture-only');
+}
+test('explicit secure and IPv6 local endpoints preserve the intended socket URL',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    for(const [host,expected] of [
+      ['wss://relay.example:9443/custom','wss://relay.example:9443/custom'],
+      ['wss://relay.example','wss://relay.example/ws'],
+      ['wss://relay.example/','wss://relay.example/'],
+      ['::1','ws://[::1]:8080/ws'],
+      ['127.0.0.1','ws://127.0.0.1:8080/ws'],
+    ]){
+      const page=await browser.newPage();
+      await page.goto('http://127.0.0.1:'+port+'/tests/live-thread.html');
+      await page.locator('form input').nth(0).fill(host);
+      await fillCredentials(page);
+      await page.getByRole('button',{name:'Sign In',exact:true}).click();
+      await page.waitForFunction(()=>window.fixtureInitialEndpoints().length===1);
+      assert.deepEqual(await page.evaluate(()=>window.fixtureInitialEndpoints()),[expected]);
+      await page.close();
+    }
+  }finally{await browser?.close();await server.close();}
+});
+
+test('HTTPS login refuses insecure or credential-bearing URLs before connecting and accepts an explicit WSS path',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'vibe-https-fixture-'));
+  let browser,server;
+  try{
+    const key=join(directory,'key.pem'),cert=join(directory,'cert.pem');
+    execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-keyout',key,'-out',cert],{stdio:'ignore'});
+    server=await createServer({server:{host:'127.0.0.1',port:0,https:{key:await readFile(key),cert:await readFile(cert)}},logLevel:'error'});
+    await server.listen();const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage({ignoreHTTPSErrors:true});
+    await page.goto('https://127.0.0.1:'+port+'/tests/live-thread.html');
+    await fillCredentials(page);
+    const host=page.locator('form input').nth(0);
+    for(const invalid of ['ws://relay.example/ws','wss://user:password@relay.example/ws','https://relay.example/ws','wss://relay.example/ws?token=fixture','wss://relay.example:0/ws']){
+      await host.fill(invalid);
+      await page.getByRole('button',{name:'Sign In',exact:true}).click();
+      await page.getByText(/Connection error:/).waitFor({timeout:3000});
+      assert.deepEqual(await page.evaluate(()=>window.fixtureInitialEndpoints()),[]);
+    }
+    await host.fill('wss://relay.example:9443/custom');
+    await page.getByRole('button',{name:'Sign In',exact:true}).click();
+    await page.waitForFunction(()=>window.fixtureInitialEndpoints().length===1);
+    assert.deepEqual(await page.evaluate(()=>window.fixtureInitialEndpoints()),['wss://relay.example:9443/custom']);
+    const another=await browser.newPage({ignoreHTTPSErrors:true});
+    await another.goto('https://127.0.0.1:'+port+'/tests/live-thread.html');
+    await fillCredentials(another);
+    await another.locator('form input').nth(0).fill('relay.example');
+    await another.locator('form input').nth(1).fill('8443');
+    await another.getByRole('button',{name:'Sign In',exact:true}).click();
+    await another.waitForFunction(()=>window.fixtureInitialEndpoints().length===1);
+    assert.deepEqual(await another.evaluate(()=>window.fixtureInitialEndpoints()),['wss://relay.example:8443/ws']);
+  }finally{await browser?.close();await server?.close();await rm(directory,{recursive:true,force:true});}
 });

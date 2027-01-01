@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { VibeClient } from '@vibe/sdk';
+import { socketEndpoint } from '../lib/socketEndpoint';
 
 interface AuthModalProps {
   onSuccess: (client: VibeClient, username: string) => void;
@@ -7,8 +8,10 @@ interface AuthModalProps {
 
 export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess }) => {
   const [isRegister, setIsRegister] = useState(false);
-  const [host, setHost] = useState(window.location.hostname || '127.0.0.1');
-  const [port, setPort] = useState('8080'); // Netty WebSocket bridge port
+  const securePage = window.location.protocol === 'https:';
+  const [host, setHost] = useState(securePage ? '' : window.location.hostname || '127.0.0.1');
+  const [port, setPort] = useState(securePage ? '443' : '8080');
+  const explicitEndpoint = host.includes('://');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -29,7 +32,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess }) => {
     let client: VibeClient | undefined;
     let adopted = false;
     try {
-      const wsUrl = `ws://${host}:${port}/ws`;
+      const wsUrl = socketEndpoint(host, port, window.location.protocol);
       client = new VibeClient({ wsUrl });
       client.connect();
 
@@ -56,8 +59,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess }) => {
           setStatus(`Login failed: ${res.errorMessage}`);
         }
       }
-    } catch (err: any) {
-      setStatus(`Connection error: ${err.message}`);
+    } catch (err: unknown) {
+      setStatus(`Connection error: ${err instanceof Error ? err.message : 'Unable to connect'}`);
     } finally {
       if (client && !adopted) client.close();
       setBusy(false);
@@ -78,14 +81,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess }) => {
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 8 }}>
             <div>
-              <label style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Host</label>
-              <input value={host} onChange={e => setHost(e.target.value)} style={{ width: '100%' }} />
+              <label htmlFor="vibe-host" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Bridge host or WebSocket URL</label>
+              <input id="vibe-host" value={host} onChange={e => setHost(e.target.value)} placeholder={securePage ? 'wss://your-bridge/ws' : 'Host or ws:// endpoint'} style={{ width: '100%' }} autoComplete="off" />
             </div>
             <div>
-              <label style={{ fontSize: 11, color: 'var(--text-secondary)' }}>WS Port</label>
-              <input value={port} onChange={e => setPort(e.target.value)} style={{ width: '100%' }} />
+              <label htmlFor="vibe-port" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Bridge port</label>
+              <input id="vibe-port" value={port} onChange={e => setPort(e.target.value)} disabled={explicitEndpoint} inputMode="numeric" style={{ width: '100%' }} />
             </div>
           </div>
+          <p style={{fontSize: 11, color: 'var(--text-muted)', margin: 0}}>
+            {securePage ? 'Connect to your own TLS-enabled Vibe bridge. This web page does not host the message server.' : 'Use your running local bridge or enter an explicit WebSocket endpoint.'}
+          </p>
 
           <div>
             <label style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Username</label>
@@ -111,7 +117,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess }) => {
           )}
 
           {status && (
-            <div style={{ fontSize: 12, color: status.includes('failed') || status.includes('error') || status.includes('rejected') ? 'var(--status-danger)' : 'var(--status-info)', textAlign: 'center' }}>
+            <div role={status.startsWith('Connection error:') ? 'alert' : 'status'} style={{ fontSize: 12, color: status.includes('failed') || status.includes('error') || status.includes('rejected') ? 'var(--status-danger)' : 'var(--status-info)', textAlign: 'center' }}>
               {status}
             </div>
           )}

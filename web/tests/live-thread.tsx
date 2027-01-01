@@ -20,7 +20,9 @@ if(new URLSearchParams(location.search).get('durability')==='unsupported') {
 let initialMode=new URLSearchParams(location.search).get('handshake')??'immediate';
 let initialHandshake:{frame:Frame;resolve:(reply:Frame)=>void}|undefined;
 let initialLoginCalls=0,initialRegisterCalls=0,initialClosed=0;
+const initialEndpoints:string[]=[];
 VibeClient.prototype.connect = function () {
+  initialEndpoints.push(this.config.wsUrl);
   const client=this;
   transportOpen=true;
   Object.assign(this,{
@@ -71,6 +73,7 @@ VibeClient.prototype.login = async function () {
 
 let seq = 0n;
 Object.assign(window, {
+  fixtureInitialEndpoints(){return [...initialEndpoints];},
   fixtureInitialCounts(){return {login:initialLoginCalls,register:initialRegisterCalls,closed:initialClosed};},
   fixtureInitialPending(){return !!initialHandshake;},
   fixtureCompleteInitial(valid:boolean){
