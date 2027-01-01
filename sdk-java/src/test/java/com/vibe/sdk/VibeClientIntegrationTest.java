@@ -187,4 +187,101 @@ class VibeClientIntegrationTest {
             });
         }
     }
+
+    @Test
+    void testPreviouslyAuthenticatedUserCanQueueWhileTransportIsDown(@TempDir Path clientDir) throws Exception {
+        VibeClientConfig cfg = VibeClientConfig.builder()
+                .host("127.0.0.1").port(tcpPort).tlsEnabled(false)
+                .deviceId("fixture-offline").storageDir(clientDir)
+                .reconnectInitialDelayMs(60_000).reconnectMaxDelayMs(60_000).build();
+        try (VibeClient client = new VibeClient(cfg)) {
+            client.start().get(5, TimeUnit.SECONDS);
+            var auth = client.register("offlinefixture", "fixture-pass", "Offline", "Fixture", "avatar.png")
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(client.createConversation(ConversationType.GROUP, "Offline fixture",
+                    List.of(client.authenticatedUserId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+            UUID conv = client.storage().getAllConversations().getFirst().conversationId();
+            // An actual server transport closure, not a mocked connection flag.
+            server.close();
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (client.isConnected() && System.nanoTime() < end) {
+                Thread.sleep(10);
+            }
+            assertThat(client.isConnected()).isFalse();
+            assertThat(client.isAuthenticated()).isFalse();
+            var accepted = client.sendMessage(conv, "offline fixture", null).get(5, TimeUnit.SECONDS);
+            assertThat(accepted.isSuccess()).isTrue();
+            assertThat(accepted.assignedSeq()).isZero();
+            assertThat(client.storage().getPendingOutbox()).hasSize(1);
+            var message = client.storage().getMessages(conv, 10, 0).getFirst();
+            assertThat(message.status()).isEqualTo(com.vibe.sdk.storage.MessageDeliveryStatus.PENDING_OUTBOX);
+            assertThat(message.content()).isEqualTo("offline fixture");
+            var command = (com.vibe.domain.command.SendMessageCommand)
+                    com.vibe.domain.command.DomainCommandCodec.decode(java.nio.ByteBuffer.wrap(
+                            client.storage().getPendingOutbox().getFirst().payload()));
+            assertThat(command.messageId()).isEqualTo(message.messageId());
+            assertThat(command.callerUserId()).isEqualTo(auth.userId());
+        }
+    }
+
+    @Test
+    void testSharedDeviceDoesNotExposeAnotherAccountCache(@TempDir Path clientDir) throws Exception {
+        VibeClientConfig cfg = VibeClientConfig.builder()
+                .host("127.0.0.1").port(tcpPort).tlsEnabled(false)
+                .deviceId("fixture-shared").storageDir(clientDir).build();
+        UUID firstConversation;
+        String aliceId;
+        try (VibeClient alice = new VibeClient(cfg)) {
+            alice.start().get(5, TimeUnit.SECONDS);
+            var auth = alice.register("fixturealice", "fixture-pass", "Alice", "Fixture", "avatar.png")
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            aliceId = auth.userId();
+            assertThat(alice.createConversation(ConversationType.GROUP, "Alice private fixture",
+                    List.of(aliceId)).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+            firstConversation = alice.storage().getAllConversations().getFirst().conversationId();
+            assertThat(alice.sendMessage(firstConversation, "Alice fixture", null)
+                    .get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        try (VibeClient bob = new VibeClient(cfg)) {
+            bob.start().get(5, TimeUnit.SECONDS);
+            var auth = bob.register("fixturebob", "fixture-pass", "Bob", "Fixture", "avatar.png")
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(auth.userId()).isNotEqualTo(aliceId);
+            assertThat(bob.storage().getConversation(firstConversation)).isEmpty();
+            assertThat(bob.storage().getMessages(firstConversation, 10, 0)).isEmpty();
+            assertThat(bob.storage().getAllConversations()).isEmpty();
+            assertThat(bob.createConversation(ConversationType.GROUP, "Bob fixture",
+                    List.of(auth.userId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+            assertThat(bob.storage().getAllConversations()).extracting(StoredConversation::title)
+                    .containsExactly("Bob fixture");
+        }
+        try (VibeClient aliceAgain = new VibeClient(cfg)) {
+            aliceAgain.start().get(5, TimeUnit.SECONDS);
+            var auth = aliceAgain.login("fixturealice", "fixture-pass").get(5, TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(auth.userId()).isEqualTo(aliceId);
+            assertThat(aliceAgain.storage().getAllConversations()).extracting(StoredConversation::title)
+                    .containsExactly("Alice private fixture");
+            assertThat(aliceAgain.storage().getMessages(firstConversation, 10, 0))
+                    .extracting(StoredMessage::content).containsExactly("Alice fixture");
+        }
+    }
+
+    @Test
+    void testRejectedAuthenticationRevokesLocalSendAuthority(@TempDir Path clientDir) throws Exception {
+        VibeClientConfig cfg = VibeClientConfig.builder().host("127.0.0.1").port(tcpPort)
+                .tlsEnabled(false).deviceId("fixture-auth-reject").storageDir(clientDir).build();
+        try (VibeClient client = new VibeClient(cfg)) {
+            client.start().get(5, TimeUnit.SECONDS);
+            var auth = client.register("fixtureauth", "fixture-pass", "Auth", "Fixture", "avatar.png")
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(client.login("fixtureauth", "incorrect-password").get(5, TimeUnit.SECONDS).isSuccess()).isFalse();
+            assertThat(client.isAuthenticated()).isFalse();
+            assertThat(client.authenticatedUserId()).isNull();
+        }
+    }
 }
