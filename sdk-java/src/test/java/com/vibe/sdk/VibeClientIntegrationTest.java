@@ -335,8 +335,10 @@ class VibeClientIntegrationTest {
         private final AtomicBoolean closed = new AtomicBoolean();
         private final AtomicBoolean armed = new AtomicBoolean();
         private final AtomicLong selectedCorrelation = new AtomicLong(-1L);
+        private final AtomicLong replayCorrelation = new AtomicLong(-1L);
         private final AtomicReference<CommandPayload> original = new AtomicReference<>();
         private final CompletableFuture<CommandPayload> replayed = new CompletableFuture<>();
+        private final CompletableFuture<CommandResultPayload> replayedReceipt = new CompletableFuture<>();
         private final CompletableFuture<CommandResultPayload> authoritative = new CompletableFuture<>();
         private final java.util.Set<Socket> peers = ConcurrentHashMap.newKeySet();
         private final ExecutorService workers = Executors.newCachedThreadPool(r -> {
@@ -391,7 +393,9 @@ class VibeClientIntegrationTest {
                             if (armed.get() && original.compareAndSet(null, command)) {
                                 selectedCorrelation.set(header.correlationId());
                             } else if (original.get() != null && !armed.get()) {
-                                replayed.complete(command);
+                                if (replayCorrelation.compareAndSet(-1L, header.correlationId())) {
+                                    replayed.complete(command);
+                                }
                             }
                         }
                     }
@@ -418,6 +422,10 @@ class VibeClientIntegrationTest {
                             continue;
                         }
                     }
+                    if (!toServer && !armed.get() && header.type() == FrameType.COMMAND_RESULT
+                            && header.correlationId() == replayCorrelation.get()) {
+                        replayedReceipt.complete(CommandResultPayload.decode(ByteBuffer.wrap(body)));
+                    }
                     output.write(headerBytes);
                     output.write(body);
                     output.flush();
@@ -427,6 +435,7 @@ class VibeClientIntegrationTest {
             } catch (RuntimeException invalidFrame) {
                 authoritative.completeExceptionally(invalidFrame);
                 replayed.completeExceptionally(invalidFrame);
+                replayedReceipt.completeExceptionally(invalidFrame);
             } finally {
                 closePeer(source);
                 closePeer(target);
@@ -510,6 +519,10 @@ class VibeClientIntegrationTest {
                 CommandPayload retry = proxy.replayed.get(10, TimeUnit.SECONDS);
                 assertThat(retry.clientMessageId()).isEqualTo(original.clientMessageId());
                 assertThat(retry.body()).isEqualTo(original.body());
+                var replayResult = proxy.replayedReceipt.get(10, TimeUnit.SECONDS);
+                assertThat(replayResult.isSuccess()).isTrue();
+                assertThat(replayResult.assignedSeq()).isEqualTo(committed.assignedSeq());
+                assertThat(replayResult.payload()).isEqualTo(committed.payload());
                 long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
                 while ((!reopened.storage().getPendingOutbox().isEmpty()
                         || reopened.storage().getMessages(conv, 10, 0).getFirst().seqNumber() == 0)
@@ -529,8 +542,15 @@ class VibeClientIntegrationTest {
                 // A subsequent distinct command is a real server-side positive control.
                 var next = reopened.sendMessage(conv, "next distinct fixture", null).get(5, TimeUnit.SECONDS);
                 assertThat(next.isSuccess()).isTrue();
-                assertThat(next.assignedSeq()).isEqualTo(committed.assignedSeq() + 1);
-                assertThat(server.stateMachine().getMessages(conv, 1, 10)).hasSize(2);
+                // Receipt acknowledgments also occupy the conversation sequence space,
+                // so message sequences need not be adjacent.
+                assertThat(next.assignedSeq()).isGreaterThan(committed.assignedSeq());
+                var history = server.stateMachine().getMessages(conv, 1, 10);
+                assertThat(history).hasSize(2);
+                assertThat(history.get(0).messageId()).isEqualTo(send.messageId());
+                assertThat(history.get(0).seq()).isEqualTo(committed.assignedSeq());
+                assertThat(history.get(1).seq()).isEqualTo(next.assignedSeq());
+                assertThat(history.get(1).content()).isEqualTo("next distinct fixture");
             }
         }
     }
