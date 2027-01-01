@@ -1,6 +1,7 @@
 package com.vibe.sdk;
 
 import com.vibe.domain.entity.ConversationType;
+import com.vibe.domain.event.MessageSentEvent;
 import com.vibe.protocol.payload.AuthResultPayload;
 import com.vibe.protocol.payload.CommandResultPayload;
 import com.vibe.protocol.payload.ConversationEventPayload;
@@ -18,6 +19,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.net.ServerSocket;
 import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.util.concurrent.ExecutionException;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -25,6 +28,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 
 class VibeClientIntegrationTest {
 
@@ -127,6 +131,60 @@ class VibeClientIntegrationTest {
             List<StoredMessage> storedMessages = client.storage().getMessages(convId, 10, 0);
             assertThat(storedMessages).isNotEmpty();
             assertThat(storedMessages.get(0).content()).isEqualTo("Hello world via Java SDK!");
+        }
+    }
+
+    @Test
+    void testOutboxInsertFailureCannotPublishOrLeavePhantomPendingMessage(@TempDir Path clientDir) throws Exception {
+        VibeClientConfig clientConfig = VibeClientConfig.builder()
+                .host("127.0.0.1").port(tcpPort).tlsEnabled(false)
+                .deviceId("test-dev-atomic").storageDir(clientDir).build();
+        try (VibeClient client = new VibeClient(clientConfig)) {
+            BlockingQueue<ConversationEventPayload> events = new LinkedBlockingQueue<>();
+            client.addListener(new VibeClientListener() {
+                @Override public void onMessageReceived(ConversationEventPayload event) {
+                    events.offer(event);
+                }
+            });
+            client.start().get(5, TimeUnit.SECONDS);
+            AuthResultPayload auth = client.register("atomicuser", "fixture-pass", "Atomic", "Fixture", "avatar.png")
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(client.createConversation(ConversationType.GROUP, "Atomic group",
+                    List.of(client.authenticatedUserId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+            UUID convId = client.storage().getAllConversations().get(0).conversationId();
+            String db = "jdbc:sqlite:" + clientDir.resolve("vibe-client-test-dev-atomic.db").toAbsolutePath();
+            try (var conn = DriverManager.getConnection(db); var stmt = conn.createStatement()) {
+                stmt.execute("CREATE TRIGGER reject_outbox BEFORE INSERT ON outbox "
+                        + "BEGIN SELECT RAISE(ABORT, 'fixture outbox insert rejected'); END");
+            }
+            boolean failed = false;
+            try {
+                client.sendMessage(convId, "must not publish", null).get(5, TimeUnit.SECONDS);
+            } catch (ExecutionException expected) {
+                failed = true;
+            }
+            List<StoredMessage> afterFailure = client.storage().getMessages(convId, 10, 0);
+            var pendingAfterFailure = client.storage().getPendingOutbox();
+            try (var conn = DriverManager.getConnection(db); var stmt = conn.createStatement()) {
+                stmt.execute("DROP TRIGGER reject_outbox");
+            }
+            // A real accepted message is a positive control and a barrier to
+            // detect the earlier unwanted publication in the same connection.
+            var accepted = client.sendMessage(convId, "accepted control", null).get(5, TimeUnit.SECONDS);
+            assertThat(accepted.isSuccess()).isTrue();
+            var first = events.poll(5, TimeUnit.SECONDS);
+            assertThat(first).isNotNull();
+            var decoded = MessageSentEvent.decode(first.eventId(), first.conversationId(),
+                    first.seqNumber(), first.senderUserId(), first.timestamp(),
+                    java.nio.ByteBuffer.wrap(first.payload()));
+            final boolean persistenceFailed = failed;
+            assertSoftly(soft -> {
+                soft.assertThat(persistenceFailed).as("Rejected durable write must fail the send").isTrue();
+                soft.assertThat(afterFailure).as("No tentative row after transaction abort").isEmpty();
+                soft.assertThat(pendingAfterFailure).as("No partial outbox item").isEmpty();
+                soft.assertThat(decoded.content()).as("Only accepted control reached the event stream").isEqualTo("accepted control");
+            });
         }
     }
 }

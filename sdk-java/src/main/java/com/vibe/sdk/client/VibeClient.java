@@ -385,20 +385,22 @@ public final class VibeClient implements AutoCloseable {
         byte[] payloadBytes = new byte[buf.remaining()];
         buf.get(payloadBytes);
 
-        // Store tentatively in local SQLite messages table and offline outbox
+        // A message is accepted locally only after its command and cache row
+        // have committed together. Never publish an unrecorded command.
+        OutboxItem item = new OutboxItem(
+                clientMsgId, CommandType.SEND_MESSAGE, conversationId, payloadBytes, now, 0
+        );
         try {
-            storage.saveMessage(new StoredMessage(
-                    messageId, conversationId, authenticatedUserId, 0,
-                    content, now, MessageDeliveryStatus.PENDING_OUTBOX,
+            storage.persistPendingMessage(new StoredMessage(
+                    messageId, conversationId, cmd.callerUserId(), 0,
+                    cmd.content(), now, MessageDeliveryStatus.PENDING_OUTBOX,
                     attachment != null ? attachment.attachmentId() : null,
                     attachment != null ? attachment.fileName() : null,
                     attachment != null ? attachment.sizeBytes() : 0
-            ));
-            storage.enqueueOutbox(new OutboxItem(
-                    clientMsgId, CommandType.SEND_MESSAGE, conversationId, payloadBytes, now, 0
-            ));
+            ), item);
         } catch (SQLException e) {
             log.error("Failed to persist message to SQLite outbox: {}", e.getMessage(), e);
+            return CompletableFuture.failedFuture(e);
         }
 
         // If not connected, outbox processor will drain when connection restores
@@ -413,16 +415,16 @@ public final class VibeClient implements AutoCloseable {
         Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
 
         return sendRequest(frame, cid).thenApply(resFrame -> {
+            if (resFrame.type() != FrameType.COMMAND_RESULT) {
+                throw new CompletionException(new IOException("Unexpected response to send command"));
+            }
             CommandResultPayload result = CommandResultPayload.decode(resFrame.payload().duplicate());
             try {
-                if (result.isSuccess()) {
-                    storage.removeOutbox(clientMsgId);
-                    storage.updateMessageStatus(messageId, MessageDeliveryStatus.COMMITTED);
-                } else {
-                    storage.updateMessageStatus(messageId, MessageDeliveryStatus.FAILED);
-                }
+                storage.resolveQueuedMessage(item, result.isSuccess());
             } catch (SQLException e) {
-                log.warn("Failed to update message status in SQLite: {}", e.getMessage());
+                // The server result remains authoritative. A failed local
+                // transaction keeps the exact command queued for reconciliation.
+                log.warn("Message result received but local outbox resolution failed: {}", e.getMessage(), e);
             }
             return result;
         });
