@@ -451,6 +451,8 @@ test('explicit secure and IPv6 local endpoints preserve the intended socket URL'
     browser=await chromium.launch();
     for(const [host,expected] of [
       ['wss://relay.example:9443/custom','wss://relay.example:9443/custom'],
+      ['wss://relay.example','wss://relay.example/ws'],
+      ['wss://relay.example/','wss://relay.example/'],
       ['::1','ws://[::1]:8080/ws'],
       ['127.0.0.1','ws://127.0.0.1:8080/ws'],
     ]){
@@ -479,7 +481,7 @@ test('HTTPS login refuses insecure or credential-bearing URLs before connecting 
     await page.goto('https://127.0.0.1:'+port+'/tests/live-thread.html');
     await fillCredentials(page);
     const host=page.locator('form input').nth(0);
-    for(const invalid of ['ws://relay.example/ws','wss://user:password@relay.example/ws','https://relay.example/ws','wss://relay.example/ws?token=fixture']){
+    for(const invalid of ['ws://relay.example/ws','wss://user:password@relay.example/ws','https://relay.example/ws','wss://relay.example/ws?token=fixture','wss://relay.example:0/ws']){
       await host.fill(invalid);
       await page.getByRole('button',{name:'Sign In',exact:true}).click();
       await page.getByText(/Connection error:/).waitFor({timeout:3000});
@@ -489,5 +491,13 @@ test('HTTPS login refuses insecure or credential-bearing URLs before connecting 
     await page.getByRole('button',{name:'Sign In',exact:true}).click();
     await page.waitForFunction(()=>window.fixtureInitialEndpoints().length===1);
     assert.deepEqual(await page.evaluate(()=>window.fixtureInitialEndpoints()),['wss://relay.example:9443/custom']);
+    const another=await browser.newPage({ignoreHTTPSErrors:true});
+    await another.goto('https://127.0.0.1:'+port+'/tests/live-thread.html');
+    await fillCredentials(another);
+    await another.locator('form input').nth(0).fill('relay.example');
+    await another.locator('form input').nth(1).fill('8443');
+    await another.getByRole('button',{name:'Sign In',exact:true}).click();
+    await another.waitForFunction(()=>window.fixtureInitialEndpoints().length===1);
+    assert.deepEqual(await another.evaluate(()=>window.fixtureInitialEndpoints()),['wss://relay.example:8443/ws']);
   }finally{await browser?.close();await server?.close();await rm(directory,{recursive:true,force:true});}
 });
