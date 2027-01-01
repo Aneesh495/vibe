@@ -1,0 +1,167 @@
+package com.vibe.desktop;
+
+import com.vibe.desktop.model.DesktopState;
+import com.vibe.desktop.ui.ChatThreadPanel;
+import com.vibe.domain.command.DomainCommandCodec;
+import com.vibe.domain.command.SendMessageCommand;
+import com.vibe.domain.entity.ConversationType;
+import com.vibe.sdk.client.VibeClient;
+import com.vibe.sdk.config.VibeClientConfig;
+import com.vibe.sdk.storage.MessageDeliveryStatus;
+import com.vibe.sdk.storage.SqliteClientStorage;
+import com.vibe.server.VibeServer;
+import com.vibe.server.VibeServerConfig;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import javax.swing.*;
+import java.awt.Component;
+import java.awt.Container;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.ByteBuffer;
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
+
+class ChatSubmissionTest {
+    private static int freePort() throws Exception {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            return socket.getLocalPort();
+        }
+    }
+
+    private static <T extends Component> T find(Container root, Class<T> type) {
+        for (Component child : root.getComponents()) {
+            if (type.isInstance(child)) return type.cast(child);
+            if (child instanceof Container c) {
+                T match = find(c, type);
+                if (match != null) return match;
+            }
+        }
+        return null;
+    }
+
+    private static JButton sendButton(Container root) {
+        for (Component child : root.getComponents()) {
+            if (child instanceof JButton button && "Send".equals(button.getText())) return button;
+            if (child instanceof Container c) {
+                JButton result = sendButton(c);
+                if (result != null) return result;
+            }
+        }
+        return null;
+    }
+
+    private static boolean labelContains(Container root, String content) {
+        for (Component child : root.getComponents()) {
+            if (child instanceof JLabel label && label.getText() != null && label.getText().contains(content)) {
+                return true;
+            }
+            if (child instanceof Container c && labelContains(c, content)) return true;
+        }
+        return false;
+    }
+
+    @Test
+    void failedLocalTransactionKeepsDraftAndOfflineRetryQueuesExactReply(@TempDir Path dir) throws Exception {
+        int tcp = freePort();
+        int ws = freePort();
+        VibeServer server = new VibeServer(VibeServerConfig.builder()
+                .mode(VibeServerConfig.ServerMode.STANDALONE).tcpPort(tcp).wsPort(ws)
+                .tlsEnabled(false).storageDir(dir.resolve("server")).deliveryLanes(2).build());
+        server.start();
+        boolean stopped = false;
+        try (VibeClient client = new VibeClient(VibeClientConfig.builder()
+                .host("127.0.0.1").port(tcp).tlsEnabled(false).deviceId("desktop-reply-test")
+                .storageDir(dir.resolve("client")).build())) {
+            client.start().get(5, TimeUnit.SECONDS);
+            assertThat(client.register("desktopuser", "fixture-pass", "Desktop", "Fixture", "avatar.png")
+                    .get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+            assertThat(client.createConversation(ConversationType.GROUP, "Draft test",
+                    List.of(client.authenticatedUserId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+            var conv = client.storage().getAllConversations().get(0);
+            assertThat(client.sendMessage(conv.conversationId(), "Parent", null)
+                    .get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+            var parent = client.storage().getMessages(conv.conversationId(), 10, 0).get(0);
+            DesktopState state = new DesktopState();
+            AtomicReference<ChatThreadPanel> panelRef = new AtomicReference<>();
+            SwingUtilities.invokeAndWait(() -> {
+                state.setClient(client);
+                panelRef.set(new ChatThreadPanel(state));
+            });
+            SwingUtilities.invokeAndWait(() -> state.selectConversation(conv));
+            SwingUtilities.invokeAndWait(() -> {});
+            ChatThreadPanel panel = panelRef.get();
+            JTextField input = find(panel, JTextField.class);
+            JButton send = sendButton(panel);
+            JList<?> messages = find(panel, JList.class);
+            assertThat(input).isNotNull();
+            assertThat(send).isNotNull();
+            assertThat(messages).isNotNull();
+            String db = "jdbc:sqlite:" + client.storage().databasePath().toAbsolutePath();
+            try (var conn = DriverManager.getConnection(db); var stmt = conn.createStatement()) {
+                stmt.execute("CREATE TRIGGER reject_desktop_outbox BEFORE INSERT ON outbox "
+                        + "BEGIN SELECT RAISE(ABORT, 'fixture desktop outbox rejected'); END");
+            }
+            SwingUtilities.invokeAndWait(() -> {
+                messages.setSelectedIndex(0);
+                ((JMenuItem) messages.getComponentPopupMenu().getComponent(0)).doClick();
+                input.setText("Keep this draft");
+                send.doClick();
+            });
+            SwingUtilities.invokeAndWait(() -> {});
+            String draftAfterFailure = input.getText();
+            boolean errorAfterFailure = labelContains(panel, "Not saved");
+            var before = client.storage().getMessages(conv.conversationId(), 10, 0);
+            var outboxBefore = client.storage().getPendingOutbox();
+            try (var conn = DriverManager.getConnection(db); var stmt = conn.createStatement()) {
+                stmt.execute("DROP TRIGGER reject_desktop_outbox");
+            }
+            try (var foreignStore = new SqliteClientStorage(dir.resolve("foreign"), "other-account")) {
+                assertThatThrownBy(() -> client.submitMessage(conv.conversationId(), "wrong account", null,
+                        parent.messageId(), foreignStore)).isInstanceOf(IllegalStateException.class);
+                assertThat(client.storage().getMessages(conv.conversationId(), 10, 0)).hasSize(1);
+                assertThat(client.storage().getPendingOutbox()).isEmpty();
+                assertThat(foreignStore.getPendingOutbox()).isEmpty();
+            }
+            server.close();
+            stopped = true;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            while (client.isConnected() && System.nanoTime() < deadline) Thread.sleep(20);
+            assertThat(client.isConnected()).isFalse();
+            assertThat(client.authenticatedUserId()).isNotNull();
+            // Re-entering text only on the old broken implementation allows
+            // both the failure and positive-control assertions to be observed.
+            SwingUtilities.invokeAndWait(() -> {
+                if (input.getText().isEmpty()) input.setText("Keep this draft");
+                send.doClick();
+            });
+            SwingUtilities.invokeAndWait(() -> {});
+            SwingUtilities.invokeAndWait(() -> {});
+            var pending = client.storage().getPendingOutbox();
+            assertThat(pending).hasSize(1);
+            var command = (SendMessageCommand) DomainCommandCodec.decode(ByteBuffer.wrap(pending.get(0).payload()));
+            assertSoftly(soft -> {
+                soft.assertThat(draftAfterFailure).as("Failed local save keeps the original draft").isEqualTo("Keep this draft");
+                soft.assertThat(errorAfterFailure).as("Failure is visible beside the composer").isTrue();
+                soft.assertThat(before).hasSize(1);
+                soft.assertThat(outboxBefore).isEmpty();
+                soft.assertThat(input.getText()).as("Successful durable acceptance clears the draft").isEmpty();
+                soft.assertThat(command.replyToMessageId()).as("Failed attempt keeps the reply target").isEqualTo(parent.messageId());
+                soft.assertThat(command.content()).isEqualTo("Keep this draft");
+                soft.assertThat(state.getMessageListModel().size()).isEqualTo(2);
+                soft.assertThat(state.getMessageListModel().getElementAt(1).status())
+                        .isEqualTo(MessageDeliveryStatus.PENDING_OUTBOX);
+            });
+        } finally {
+            if (!stopped) server.close();
+        }
+    }
+}
