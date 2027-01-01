@@ -1,3 +1,5 @@
+import org.gradle.api.tasks.bundling.AbstractArchiveTask
+
 plugins {
     `java-library`
 }
@@ -5,6 +7,13 @@ plugins {
 allprojects {
     group = "com.vibe"
     version = "2.0.0"
+
+    // A rebuilt distribution must not differ only because ZIP/TAR/JAR
+    // entries inherited clock timestamps or filesystem traversal order.
+    tasks.withType<AbstractArchiveTask>().configureEach {
+        isPreserveFileTimestamps = false
+        isReproducibleFileOrder = true
+    }
 
     repositories {
         mavenCentral()
@@ -138,6 +147,20 @@ project(":sdk-java") {
 }
 
 project(":desktop") {
+    apply(plugin = "application")
+
+    extensions.configure<JavaApplication> {
+        mainClass.set("com.vibe.desktop.VibeDesktopMain")
+    }
+
+    extensions.configure<org.gradle.api.distribution.DistributionContainer> {
+        named("main") {
+            contents {
+                from(rootProject.file("LICENSE"))
+            }
+        }
+    }
+
     dependencies {
         "implementation"(project(":sdk-java"))
         "implementation"(project(":domain"))

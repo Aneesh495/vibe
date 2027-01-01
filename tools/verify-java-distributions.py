@@ -118,7 +118,21 @@ def main():
             checked_extract(paths[app], workspace, f"{app}-{VERSION}") for app in APPS
         ]
         smoke(server, desktop, workspace)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    manifest = ROOT / "build/java-distributions-manifest.json"
+    manifest.parent.mkdir(exist_ok=True)
+    manifest.write_text(json.dumps({
+        "format": "vibe-java-distributions-v1",
+        "source_commit": revision,
+        "version": VERSION,
+        "artifacts": [
+            {"path": str(path.relative_to(ROOT)), "sha256": before[app], "bytes": path.stat().st_size}
+            for app, path in paths.items()
+        ],
+        "verified": "independent rebuild, extracted launchers, authenticated SDK message receipt",
+    }, indent=2) + "\n", encoding="utf-8")
     print("Verified repeatable extracted server and desktop archives with actual SDK message delivery.")
+    print(f"Distribution manifest binds both archives to {revision}")
 
 
 if __name__ == "__main__":
