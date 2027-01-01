@@ -21,9 +21,11 @@ interface ComposerDraft {
   sending: boolean;
   error: string | null;
   rejectedText: string | null;
+  reply: StagedReply | null;
+  rejectedReply: StagedReply | null;
 }
 const newDraft = (): ComposerDraft => ({
-  text: '', revision: 0, sending: false, error: null, rejectedText: null,
+  text: '', revision: 0, sending: false, error: null, rejectedText: null, reply: null, rejectedReply: null,
 });
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '🎉', '🔥', '🚀'];
@@ -40,6 +42,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [sending, setSending] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [rejectedText, setRejectedText] = useState<string | null>(null);
+  const [rejectedReply, setRejectedReply] = useState<StagedReply | null>(null);
   const [stagedReply, setStagedReply] = useState<StagedReply | null>(null);
   const [stagedAttachment, setStagedAttachment] = useState<{ name: string; size: number } | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -55,6 +58,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     setSending(draft?.sending ?? false);
     setSubmitError(draft?.error ?? null);
     setRejectedText(draft?.rejectedText ?? null);
+    setStagedReply(draft?.reply ?? null);
+    setRejectedReply(draft?.rejectedReply ?? null);
   };
   const editDraft = (text: string) => {
     const draft = scope.current.draft;
@@ -63,6 +68,24 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     draft.revision++;
     renderDraft(draft);
   };
+  const editReply = (reply: StagedReply | null) => {
+    const draft = scope.current.draft;
+    if (!draft) return;
+    draft.reply = reply;
+    draft.revision++;
+    renderDraft(draft);
+  };
+  const restoreRejectedDraft = () => {
+    const draft = scope.current.draft;
+    if (!draft || draft.rejectedText === null) return;
+    draft.text = draft.rejectedText;
+    draft.reply = draft.rejectedReply;
+    draft.revision++;
+    renderDraft(draft);
+  };
+  const canReply = (msg: StoredMessage) => msg.seqNumber > 0n &&
+    (msg.status === MessageDeliveryStatus.COMMITTED || msg.status === MessageDeliveryStatus.DELIVERED || msg.status === MessageDeliveryStatus.READ) &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(msg.messageId);
   useLayoutEffect(() => {
     if (draftStore.current.client !== client || draftStore.current.currentUserId !== currentUserId) {
       draftStore.current = {client, currentUserId, entries: new Map()};
@@ -88,7 +111,6 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   useLayoutEffect(() => {
     loadMessages();
-    setStagedReply(null);
     setStagedAttachment(null);
     setTimeout(() => {
       bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -116,25 +138,31 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     if (!draft || !conversation || draft.sending || !draft.text.trim()) return;
     const raw = draft.text;
     const revision = draft.revision;
-    // This browser path sends text only; do not imply a local attachment
-    // or staged reply has been delivered without protocol support.
-    if (stagedAttachment || stagedReply) {
-      draft.error = 'Attachments and reply metadata are not supported in this send path. Remove the staged item to send text.';
+    const reply = draft.reply;
+    // Attachments are not implemented. The reply must still belong to a
+    // committed message in this conversation at submission time.
+    if (stagedAttachment || (reply && !client.storage.getMessages(conversation.conversationId)
+      .some(msg => msg.messageId === reply.messageId && canReply(msg)))) {
+      draft.error = stagedAttachment ? 'Attachments are not supported in this send path. Remove the staged attachment to send.'
+        : 'The reply target is no longer available. Choose a committed message or remove the reply.';
       draft.rejectedText = raw;
+      draft.rejectedReply = reply;
       renderDraft(draft);
       return;
     }
     draft.sending = true;
     draft.error = null;
     draft.rejectedText = null;
+    draft.rejectedReply = null;
     renderDraft(draft);
 
     try {
       // Acceptance here means a local queue entry exists, not that a
       // remote receipt arrived. Clear only the exact submitted revision.
-      await client.sendMessage(conversation.conversationId, raw.trim(), {waitForDrain: false});
+      await client.sendMessage(conversation.conversationId, raw.trim(), {waitForDrain: false, replyToMessageId: reply?.messageId});
       if (draft.revision === revision) {
         draft.text = '';
+        draft.reply = null;
         draft.revision++;
       }
       if (scope.current.draft === draft) loadMessages();
@@ -143,6 +171,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         ? 'Outbox is full. Your message was not queued.'
         : 'Your message was not queued. Check the connection or message and try again.';
       draft.rejectedText = raw;
+      draft.rejectedReply = reply;
       // Leave any replacement draft alone. The failed text remains
       // available through an explicit restore action.
     } finally {
@@ -250,6 +279,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       <div style={{ flex: 1, overflowY: 'auto', padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 12 }}>
         {messages.map(msg => {
           const isSelf = msg.senderId === currentUserId;
+          const parent = msg.replyToMessageId ? messages.find(row => row.messageId === msg.replyToMessageId) : undefined;
           const statusIcon = msg.status === MessageDeliveryStatus.COMMITTED ? '✓'
             : msg.status === MessageDeliveryStatus.DELIVERED ? '✓✓'
             : msg.status === MessageDeliveryStatus.READ ? '✓✓'
@@ -295,7 +325,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     borderLeft: '3px solid var(--accent-primary)',
                     borderRadius: 4, fontSize: 11, color: 'var(--text-secondary)'
                   }}>
-                    Replying to previous message
+                    {parent
+                      ? `Replying to ${parent.senderId}: ${parent.content.slice(0, 100)}`
+                      : 'Replying to previous message'}
                   </div>
                 )}
 
@@ -333,7 +365,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
                 {/* Reply trigger button */}
                 <button
-                  onClick={() => setStagedReply({
+                  disabled={!canReply(msg)}
+                  onClick={() => editReply({
                     messageId: msg.messageId,
                     senderId: msg.senderId,
                     content: msg.content.length > 30 ? msg.content.substring(0, 27) + '...' : msg.content
@@ -342,7 +375,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     background: 'transparent', border: 'none', color: 'var(--text-muted)',
                     fontSize: 11, cursor: 'pointer', padding: '0 4px'
                   }}
-                  title="Reply to message"
+                  title={canReply(msg) ? 'Reply to message' : 'Reply available after delivery'}
                 >
                   ↩ Reply
                 </button>
@@ -404,7 +437,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               Replying to <b style={{ color: 'var(--text-primary)' }}>@{stagedReply.senderId}</b>: "{stagedReply.content}"
             </span>
             <button
-              onClick={() => setStagedReply(null)}
+              onClick={() => editReply(null)}
               aria-label="Remove staged reply"
               style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 13 }}
             >
@@ -463,9 +496,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             display:'flex', alignItems:'center', gap:8, flexWrap:'wrap'
           }}>
             <span>{submitError}</span>
-            {rejectedText !== null && rejectedText !== input && (
+            {rejectedText !== null && (rejectedText !== input || rejectedReply?.messageId !== stagedReply?.messageId) && (
               <button type="button" className="btn-secondary"
-                onClick={() => editDraft(rejectedText)}>
+                onClick={restoreRejectedDraft}>
                 Restore unsent draft
               </button>
             )}
