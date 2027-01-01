@@ -53,6 +53,13 @@ class LocalDurabilityAdapterTest {
         CommandExecutionResult res1 = adapter1.executeCommand(msg1, true).get(5, TimeUnit.SECONDS);
         assertThat(res1.assignedSeq()).isEqualTo(1L);
 
+        // Snapshot a reply edge as well as its parent.
+        SendMessageCommand snapReply = new SendMessageCommand(
+                UUID.randomUUID(), 1004L, "u-bob", "d1", "c-reply",
+                UUID.randomUUID(), convId, "Snapshot reply", null, msg1.messageId());
+        assertThat(adapter1.executeCommand(snapReply, true).get(5, TimeUnit.SECONDS).assignedSeq())
+                .isEqualTo(2L);
+
         // 4. Take Snapshot at this point
         Path snapPath = adapter1.takeSnapshot();
         assertThat(snapPath).exists();
@@ -60,10 +67,10 @@ class LocalDurabilityAdapterTest {
         // 5. Send message 2 after snapshot (stored only in WAL uncheckpointed)
         SendMessageCommand msg2 = new SendMessageCommand(
                 UUID.randomUUID(), 1004L, "u-bob", "d1", "c5",
-                UUID.randomUUID(), convId, "Hello Alice, received!", null
+                UUID.randomUUID(), convId, "Hello Alice, received!", null, snapReply.messageId()
         );
         CommandExecutionResult res2 = adapter1.executeCommand(msg2, true).get(5, TimeUnit.SECONDS);
-        assertThat(res2.assignedSeq()).isEqualTo(2L);
+        assertThat(res2.assignedSeq()).isEqualTo(3L);
 
         // 6. Graceful shutdown
         adapter1.close();
@@ -79,11 +86,19 @@ class LocalDurabilityAdapterTest {
         assertThat(sm2.getConversation(convId)).isNotNull();
 
         List<Message> msgs = sm2.getMessages(convId, 1L, 10);
-        assertThat(msgs).hasSize(2);
+        assertThat(msgs).hasSize(3);
         assertThat(msgs.get(0).content()).isEqualTo("Hello Bob");
         assertThat(msgs.get(0).seq()).isEqualTo(1L);
-        assertThat(msgs.get(1).content()).isEqualTo("Hello Alice, received!");
+        assertThat(msgs.get(0).messageId()).isEqualTo(msg1.messageId());
+        assertThat(msgs.get(0).replyToMessageId()).isNull();
+        assertThat(msgs.get(1).content()).isEqualTo("Snapshot reply");
         assertThat(msgs.get(1).seq()).isEqualTo(2L);
+        assertThat(msgs.get(1).messageId()).isEqualTo(snapReply.messageId());
+        assertThat(msgs.get(1).replyToMessageId()).isEqualTo(msg1.messageId());
+        assertThat(msgs.get(2).content()).isEqualTo("Hello Alice, received!");
+        assertThat(msgs.get(2).seq()).isEqualTo(3L);
+        assertThat(msgs.get(2).messageId()).isEqualTo(msg2.messageId());
+        assertThat(msgs.get(2).replyToMessageId()).isEqualTo(snapReply.messageId());
 
         adapter2.close();
     }

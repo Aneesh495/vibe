@@ -164,7 +164,8 @@ public final class DeliveryEngine implements Closeable {
                     msg.messageId(),
                     msg.clientMessageId(),
                     msg.content(),
-                    msg.attachment()
+                    msg.attachment(),
+                    msg.replyToMessageId()
             );
             Frame frame = toWireFrame(event);
             session.tryEnqueue(frame, true, metrics);
