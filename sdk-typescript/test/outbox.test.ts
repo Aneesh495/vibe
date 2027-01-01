@@ -880,3 +880,45 @@ test('local acceptance option resolves without waiting for a held transport rece
   assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,
     MessageDeliveryStatus.COMMITTED);
 });
+
+test('initial handshake wait requires matching ACK, rejects closure and ignores stale ACK',async()=>{
+  installStorage();
+  const h=harness('alice');
+  const transition=(state:'OPEN'|'CLOSED')=>
+    (h.sdk as unknown as {handleStateChange(s:string):void}).handleStateChange(state);
+  let release!: (frame:Frame)=>void;
+  h.setReply(()=>new Promise(resolve=>{release=resolve;}));
+  transition('OPEN');
+  const old=h.sdk.waitForHandshake(1000);
+  const stale=h.commands[0]; const releaseStale=release;
+  h.transport.open=false;transition('CLOSED');
+  await assert.rejects(old,/closed during handshake/);
+  h.transport.open=true;transition('OPEN');
+  const ready=h.sdk.waitForHandshake(1000);
+  const current=h.commands[1];
+  // The current offer must be the one whose ACK is accepted.
+  assert.notEqual(current.header.correlationId,stale.header.correlationId);
+  releaseStale(Frame.create(FrameType.HANDSHAKE_ACK,stale.header.correlationId,new Uint8Array()));
+  await tick();
+  assert.equal(h.sdk.isHandshakeReady,false);
+  release(Frame.create(FrameType.HANDSHAKE_ACK,current.header.correlationId,new Uint8Array()));
+  await ready;
+  assert.equal(h.sdk.isHandshakeReady,true);
+  await h.sdk.waitForHandshake(1000);
+});
+
+test('initial negotiation rejects malformed correlation and a bounded timeout',async()=>{
+  installStorage();
+  const h=harness('alice');
+  const transition=(state:'OPEN'|'CLOSED')=>
+    (h.sdk as unknown as {handleStateChange(s:string):void}).handleStateChange(state);
+  h.setReply(async frame=>Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId+1n,new Uint8Array()));
+  transition('OPEN');
+  await assert.rejects(h.sdk.waitForHandshake(1000),/handshake rejected/i);
+  await assert.rejects(h.sdk.waitForHandshake(1000),/handshake rejected/i);
+  assert.equal(h.sdk.isHandshakeReady,false);
+  h.transport.open=false;transition('CLOSED');
+  h.transport.open=true;h.setReply(()=>new Promise(()=>{}));transition('OPEN');
+  await assert.rejects(h.sdk.waitForHandshake(5),/handshake timed out/i);
+  assert.equal(h.sdk.isHandshakeReady,false);
+});

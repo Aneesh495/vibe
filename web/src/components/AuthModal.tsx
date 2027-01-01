@@ -26,19 +26,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess }) => {
     setBusy(true);
     setStatus('Connecting to WebSocket bridge...');
 
+    let client: VibeClient | undefined;
+    let adopted = false;
     try {
       const wsUrl = `ws://${host}:${port}/ws`;
-      const client = new VibeClient({ wsUrl });
+      client = new VibeClient({ wsUrl });
       client.connect();
 
-      // Wait briefly for transport open
-      await new Promise(r => setTimeout(r, 600));
+      // The socket being open is not sufficient: the negotiated protocol
+      // must acknowledge this connection before credentials are sent.
+      await client.waitForHandshake();
 
       if (isRegister) {
         setStatus('Registering new user...');
         const res = await client.register(username.trim(), password.trim(), displayName.trim() || username.trim(), bio.trim());
         if (res.status === 0) {
           onSuccess(client, username.trim());
+          adopted = true;
         } else {
           setStatus(`Registration rejected: ${res.errorMessage}`);
         }
@@ -47,6 +51,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess }) => {
         const res = await client.login(username.trim(), password.trim());
         if (res.status === 0) {
           onSuccess(client, username.trim());
+          adopted = true;
         } else {
           setStatus(`Login failed: ${res.errorMessage}`);
         }
@@ -54,6 +59,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onSuccess }) => {
     } catch (err: any) {
       setStatus(`Connection error: ${err.message}`);
     } finally {
+      if (client && !adopted) client.close();
       setBusy(false);
     }
   };

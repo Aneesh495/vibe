@@ -37,6 +37,8 @@ export interface VibeClientConfig {
 
 export type VibeEventMap = {
   stateChange: (state: string) => void;
+  handshakeReady: () => void;
+  handshakeFailed: () => void;
   authenticated: (userId: string, token: string) => void;
   authenticationRequired: () => void;
   message: (event: ConversationEventPayload, content: string) => void;
@@ -56,6 +58,9 @@ export class VibeClient {
   private accountStores = new Map<string, VibeClientStorage>();
   public get storage(): VibeClientStorage { return this.activeStorage; }
   public get isTransportOpen(): boolean { return this.transport.isOpen(); }
+  public get isHandshakeReady(): boolean {
+    return this.transport.isOpen() && this.handshakeGeneration===this.authGeneration;
+  }
   public get isSessionAuthenticated(): boolean { return this.authReady && this.authenticatedUserId !== null; }
   public get canReauthenticate(): boolean {
     return !this.authReady && !!this.authenticatedUserId && !!this.sessionUsername &&
@@ -77,6 +82,7 @@ export class VibeClient {
   private sessionToken: string | null = null;
   private sessionUsername: string | null = null;
   private handshakeGeneration: number | null = null;
+  private handshakeFailureGeneration: number | null = null;
   private resumeAttemptGeneration: number | null = null;
   private heartbeatTimer: any = null;
 
@@ -138,6 +144,7 @@ export class VibeClient {
       this.authReady = false;
       this.authGeneration++;
       this.handshakeGeneration=null;
+      this.handshakeFailureGeneration=null;
       this.resumeAttemptGeneration=null;
       this.failPendingRequests(new Error('WebSocket connection closed'));
     }
@@ -146,9 +153,47 @@ export class VibeClient {
     if (state === 'OPEN') this.sendHandshake();
   }
 
+  /**
+   * Wait for an accepted protocol handshake on the current connection.
+   * A transport OPEN event alone does not authorize initial credentials.
+   * All subscriptions and the timeout are cleaned up on every exit.
+   */
+  public waitForHandshake(timeoutMs = this.config.ackTimeoutMs): Promise<void> {
+    if (this.isHandshakeReady) return Promise.resolve();
+    if (this.transport.isOpen() && this.handshakeFailureGeneration===this.authGeneration)
+      return Promise.reject(new Error('Protocol handshake rejected'));
+    if (!Number.isFinite(timeoutMs) || timeoutMs<=0)
+      return Promise.reject(new Error('Invalid handshake timeout'));
+    return new Promise<void>((resolve,reject)=>{
+      let settled=false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const unsubscribe: Array<()=>void>=[];
+      const finish=(error?:Error)=>{
+        if(settled)return;
+        settled=true;
+        if(timer!==undefined)clearTimeout(timer);
+        for(const off of unsubscribe)off();
+        if(error)reject(error);
+        else resolve();
+      };
+      unsubscribe.push(this.on('handshakeReady',()=>{
+        if(this.isHandshakeReady)finish();
+      }));
+      unsubscribe.push(this.on('handshakeFailed',()=>finish(new Error('Protocol handshake rejected'))));
+      unsubscribe.push(this.on('stateChange',state=>{
+        if(state==='CLOSED'||state==='CLOSING')finish(new Error('Connection closed during handshake'));
+      }));
+      timer=setTimeout(()=>finish(new Error('Protocol handshake timed out')),timeoutMs);
+      if(this.isHandshakeReady)finish();
+      else if(this.transport.isOpen() && this.handshakeFailureGeneration===this.authGeneration)
+        finish(new Error('Protocol handshake rejected'));
+    });
+  }
+
   private sendHandshake(): void {
     const generation=this.authGeneration;
     this.handshakeGeneration=null;
+    this.handshakeFailureGeneration=null;
     const cid = this.nextCorrelationId();
     const payload = encodeHandshake({
       clientVersionNumber: 1,
@@ -158,14 +203,23 @@ export class VibeClient {
     });
     const frame = Frame.create(FrameType.HANDSHAKE, cid, payload);
     this.send(frame, cid).then(ack => {
-      if (generation!==this.authGeneration || !this.transport.isOpen() ||
-          ack.header.type!==FrameType.HANDSHAKE_ACK || ack.header.correlationId!==cid) return;
+      if (generation!==this.authGeneration || !this.transport.isOpen()) return;
+      if (ack.header.type!==FrameType.HANDSHAKE_ACK || ack.header.correlationId!==cid) {
+        this.handshakeFailureGeneration=generation;
+        this.emit('handshakeFailed');
+        return;
+      }
       this.handshakeGeneration=generation;
+      this.emit('handshakeReady');
       this.emit('rawFrame', 'RX', 'HANDSHAKE_ACK', cid.toString(), ack.payload.length, 'Handshake accepted by server');
       if (!this.canReauthenticate) return;
       if (this.sessionToken) void this.resumeSameAccount(this.sessionToken,true);
       else this.emit('authenticationRequired');
-    }).catch(() => console.warn('Protocol handshake did not complete'));
+    }).catch(() => {
+      if(generation!==this.authGeneration||!this.transport.isOpen())return;
+      this.handshakeFailureGeneration=generation;
+      this.emit('handshakeFailed');
+    });
   }
 
   /**
