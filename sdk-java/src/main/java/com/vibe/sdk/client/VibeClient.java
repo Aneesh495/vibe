@@ -45,6 +45,7 @@ public final class VibeClient implements AutoCloseable {
     // Each authenticated account/server/device tuple owns a separate database.
     // Async operations capture the immutable session rather than a mutable cache.
     record LocalSession(String userId, String username, String token, SqliteClientStorage storage) {}
+    record DeliveryEpoch(LocalSession session, long generation) {}
     private final Map<String, SqliteClientStorage> accountStores = new HashMap<>();
     private final OutboxProcessor outboxProcessor;
 
@@ -543,6 +544,10 @@ public final class VibeClient implements AutoCloseable {
         OutboxItem item = new OutboxItem(
                 clientMsgId, CommandType.SEND_MESSAGE, conversationId, payloadBytes, now, 0
         );
+        // Register a possible online receipt before publishing the SQLite
+        // transaction: the existing drainer may notice the new row as soon
+        // as it commits, before this caller publishes its wake.
+        var ticket = outboxProcessor.prepare(active, clientMsgId, messageId);
         try {
             active.storage().persistPendingMessage(new StoredMessage(
                     messageId, conversationId, cmd.callerUserId(), 0,
@@ -551,43 +556,17 @@ public final class VibeClient implements AutoCloseable {
                     attachment != null ? attachment.fileName() : null,
                     attachment != null ? attachment.sizeBytes() : 0
             ), item);
-        } catch (SQLException e) {
+        } catch (SQLException | RuntimeException e) {
+            outboxProcessor.discard(ticket, e);
             log.error("Failed to persist message to SQLite outbox: {}", e.getMessage(), e);
             throw e;
         }
 
-        // If not connected, outbox processor will drain when connection restores
-        if (activeSession() != active) {
-            return new MessageSubmission(messageId, CompletableFuture.completedFuture(
-                    CommandResultPayload.success(0L, 0L, messageId.toString().getBytes(StandardCharsets.UTF_8))
-            ));
-        }
-
-        // From this point the local transaction has completed. A transport setup
-        // failure is a delivery failure, never a failure to accept the draft.
-        try {
-            CommandPayload cmdPayload = new CommandPayload(CommandType.SEND_MESSAGE, clientMsgId, conversationId, payloadBytes);
-            long cid = nextCorrelationId();
-            Frame frame = Frame.create(FrameType.COMMAND, cid, cmdPayload.encode());
-
-            var resultFuture = sendForSession(active, frame, cid).thenApply(resFrame -> {
-                if (resFrame.type() != FrameType.COMMAND_RESULT) {
-                    throw new CompletionException(new IOException("Unexpected response to send command"));
-                }
-                CommandResultPayload result = CommandResultPayload.decode(resFrame.payload().duplicate());
-                try {
-                    resolveOutboxResult(active, item, result);
-                } catch (SQLException e) {
-                    // The server result remains authoritative. A failed local
-                    // transaction keeps the exact command queued for reconciliation.
-                    log.warn("Message result received but local outbox resolution failed: {}", e.getMessage(), e);
-                }
-                return result;
-            });
-            return new MessageSubmission(messageId, resultFuture);
-        } catch (RuntimeException e) {
-            return new MessageSubmission(messageId, CompletableFuture.failedFuture(e));
-        }
+        // The durable queue is the sole delivery path for both online and
+        // offline messages. A blocked or disconnected session still gets a
+        // local acceptance receipt; never publish ahead of an older head.
+        outboxProcessor.accepted(active, ticket);
+        return new MessageSubmission(messageId, ticket.result());
     }
 
     public CompletableFuture<CommandResultPayload> addReaction(UUID conversationId, UUID messageId, String emoji) {
@@ -900,6 +879,18 @@ public final class VibeClient implements AutoCloseable {
 
     synchronized LocalSession activeSession() {
         return isAuthenticated() ? session : null;
+    }
+
+    synchronized DeliveryEpoch activeDeliveryEpoch() {
+        LocalSession active = activeSession();
+        return active == null ? null : new DeliveryEpoch(active, authGeneration);
+    }
+
+    synchronized CompletableFuture<Frame> sendForDeliveryEpoch(DeliveryEpoch expected, Frame frame, long cid) {
+        if (expected == null || !expected.equals(activeDeliveryEpoch())) {
+            return CompletableFuture.failedFuture(new IOException("Authenticated delivery epoch changed"));
+        }
+        return sendRequest(frame, cid);
     }
 
     synchronized CompletableFuture<Frame> sendForSession(LocalSession expected, Frame frame, long cid) {
