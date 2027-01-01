@@ -268,7 +268,7 @@ test('a queue-accepted send clears once even before its transport receipt',async
     await composer.fill('first submitted');await composer.press('Enter');
     await page.getByText('first submitted',{exact:true}).waitFor();
     await page.waitForFunction(()=>window.fixtureHasPendingSend());
-    await page.getByRole('button',{name:'Send',exact:true}).waitFor();
+    await page.getByRole('button',{name:'Send',exact:true}).waitFor({timeout:3000});
     assert.equal(await composer.inputValue(),'');
     await composer.fill('next draft');
     await page.evaluate(()=>window.fixtureFinishSend());

@@ -846,3 +846,18 @@ test('late token response cannot resume a superseded account generation',async()
   assert.equal(h.sdk.storage.pendingOutboxCount,0);
   assert.equal(h.sdk.isSessionAuthenticated,true);
 });
+
+test('throwing delivery observer cannot reject an already accepted message or block its drain', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice','synthetic');
+  const observed: string[] = [];
+  h.sdk.on('outboxQueued', () => {throw new Error('fixture observer failure');});
+  h.sdk.on('outboxQueued', room => observed.push(room));
+  const id=await h.sdk.sendMessage(conversation,'accepted once');
+  assert.deepEqual(observed,[conversation]);
+  assert.equal(h.commands.length,1);
+  assert.equal(h.sdk.storage.getPendingOutbox().length,0);
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,
+    MessageDeliveryStatus.COMMITTED);
+});
