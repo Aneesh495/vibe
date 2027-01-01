@@ -159,6 +159,8 @@ test('late result from an old account cannot clear a different account queue', a
   h.transport.open = false;
   await h.sdk.sendMessage(conversation, 'alice only');
   const aliceId = h.sdk.storage.getPendingOutbox()[0].clientMessageId;
+  const settledScopes: string[] = [];
+  h.sdk.on('outboxSettled' as never, ((scope:string)=>settledScopes.push(scope)) as never);
   h.transport.open = true;
   let finish!: (frame: Frame) => void;
   h.setReply(frame => new Promise(resolve => { finish = resolve; }));
@@ -175,6 +177,7 @@ test('late result from an old account cannot clear a different account queue', a
   finish(success(old));
   await tick();
   assert.deepEqual(h.sdk.storage.getPendingOutbox(), bob);
+  assert.deepEqual(settledScopes, []);
 });
 
 test('damaged conversation cache and malformed/foreign records do not discard the valid queued cohort', () => {
@@ -432,4 +435,47 @@ test('reopening the authenticated browser reconstructs the exact pending rows be
   assert.deepEqual(restored.commands.map(frame => frame.payload), pending.map(x => x.payload));
   assert.deepEqual(restored.sdk.storage.getMessages(conversation),
     expected.map((row, index) => ({ ...row, seqNumber: 51n + BigInt(index), status: MessageDeliveryStatus.COMMITTED })));
+});
+
+test('browser receipt notification is scoped to a terminal local settlement, not a timeout', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  h.transport.open = false;
+  const id = await h.sdk.sendMessage(conversation, 'receipt only');
+  const observed: Array<{ scope: string; status: string | undefined; queue: number }> = [];
+  h.sdk.on('outboxSettled' as never, ((scope: string) => {
+    observed.push({ scope, status: h.sdk.storage.getMessages(scope)
+      .find(row => row.messageId === id)?.status, queue: h.sdk.storage.getPendingOutbox().length });
+  }) as never);
+  h.transport.open = true;
+  h.setReply(async f => result(f.header.correlationId, 1, -1n, ErrorCode.DURABILITY_TIMEOUT));
+  await h.sdk.login('alice', 'synthetic');
+  await tick();
+  assert.deepEqual(observed, []);
+  h.setReply(async f => success(f, 12n));
+  await h.sdk.login('alice', 'synthetic');
+  await tick();
+  assert.deepEqual(observed, [{ scope: conversation, status: MessageDeliveryStatus.COMMITTED, queue: 0 }]);
+  await h.sdk.login('alice', 'synthetic');
+  await tick();
+  assert.equal(observed.length, 1);
+});
+
+test('terminal domain rejection notifies only current account after exact local removal', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  h.transport.open = false;
+  const messageId = await h.sdk.sendMessage(conversation, 'domain rejected');
+  const events: Array<[string, string | undefined, number]> = [];
+  h.sdk.on('outboxSettled' as never, ((scope: string) => {
+    events.push([scope,h.sdk.storage.getMessages(scope).find(m=>m.messageId===messageId)?.status,
+      h.sdk.storage.getPendingOutbox().length]);
+  }) as never);
+  h.transport.open = true;
+  h.setReply(async f => result(f.header.correlationId,1,-1n,ErrorCode.DOMAIN_NOT_A_MEMBER));
+  await h.sdk.login('alice', 'synthetic');
+  await tick();
+  assert.deepEqual(events, [[conversation,MessageDeliveryStatus.FAILED,0]]);
 });
