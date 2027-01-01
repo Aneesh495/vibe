@@ -861,3 +861,22 @@ test('throwing delivery observer cannot reject an already accepted message or bl
   assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,
     MessageDeliveryStatus.COMMITTED);
 });
+
+test('local acceptance option resolves without waiting for a held transport receipt', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice','synthetic');
+  let finish!: (frame:Frame)=>void;
+  h.setReply(()=>new Promise(resolve=>{finish=resolve;}));
+  const id=await h.sdk.sendMessage(conversation,'local acceptance',{waitForDrain:false});
+  await tick();
+  assert.equal(h.commands.length,1);
+  assert.equal(h.sdk.storage.getPendingOutbox().length,1);
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,
+    MessageDeliveryStatus.PENDING_OUTBOX);
+  finish(success(h.commands[0],43n));
+  for(let i=0;i<10 && h.sdk.storage.getPendingOutbox().length;i++)await tick();
+  assert.equal(h.sdk.storage.getPendingOutbox().length,0);
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===id)?.status,
+    MessageDeliveryStatus.COMMITTED);
+});

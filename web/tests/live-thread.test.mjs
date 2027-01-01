@@ -245,11 +245,22 @@ test('a real outbox capacity rejection preserves exact composer text',async()=>{
     assert.equal(await composer.inputValue(),'  preserve rejected draft  ');
     assert.equal(await page.getByText('preserve rejected draft',{exact:true}).count(),0);
     assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),128);
+    // A real lock delays the capacity decision while the user edits.
+    await page.evaluate(()=>window.fixtureHoldMutation());
+    await composer.fill('second rejected text');await composer.press('Enter');
+    await page.getByRole('button',{name:'Sending...'}).waitFor({timeout:3000});
+    await composer.fill('newer unsent draft');
+    await page.evaluate(()=>window.fixtureReleaseMutation());
+    await page.getByRole('alert',{name:'Message not queued'}).waitFor({timeout:3000});
+    assert.equal(await composer.inputValue(),'newer unsent draft');
+    await page.getByRole('button',{name:'Restore unsent draft'}).click();
+    assert.equal(await composer.inputValue(),'second rejected text');
+    assert.equal(await page.evaluate(()=>window.fixtureReloadPending()),128);
     await page.getByText('Second room',{exact:true}).click();
     assert.equal(await composer.inputValue(),'');
     await composer.fill('different room draft');
     await page.getByText('Actual room',{exact:true}).click();
-    assert.equal(await composer.inputValue(),'  preserve rejected draft  ');
+    assert.equal(await composer.inputValue(),'second rejected text');
     await page.getByText('Second room',{exact:true}).click();
     assert.equal(await composer.inputValue(),'different room draft');
   }finally{await browser?.close();await server.close();}

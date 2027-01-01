@@ -7,6 +7,7 @@ let signedIn: VibeClient | undefined;
 let held: { frame: Frame; resolve: (reply: Frame) => void } | undefined;
 let transportOpen=true;
 let quotaFailure=false;
+let releaseMutation: (()=>void) | undefined;
 const prefix='vibe-live-thread-fixture:';
 const originalSet=Storage.prototype.setItem;
 Storage.prototype.setItem=function(key,value){
@@ -69,6 +70,16 @@ Object.assign(window, {
     Object.assign(signedIn,{authReady:false,sessionToken:null,handshakeGeneration:generation});
     signedIn.emit('stateChange','OPEN');
     signedIn.emit('authenticationRequired');
+  },
+  fixtureHoldMutation(){
+    return new Promise<void>(resolve => {
+      void navigator.locks.request('vibe:'+prefix+':outbox:mutation', ()=>
+        new Promise<void>(release=>{releaseMutation=release;resolve();}));
+    });
+  },
+  fixtureReleaseMutation(){
+    if(!releaseMutation)throw new Error('No held mutation');
+    const release=releaseMutation;releaseMutation=undefined;release();
   },
   fixtureHasPendingSend(){return !!held;},
   fixtureReloadPending(){return new VibeClientStorage(prefix,'reader').getPendingOutbox().length;},
