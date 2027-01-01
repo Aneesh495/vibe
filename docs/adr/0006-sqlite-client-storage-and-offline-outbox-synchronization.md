@@ -51,7 +51,7 @@ sequenceDiagram
   - `COMMITTED`: persisted to server WAL or Raft log.
   - `DELIVERED`: confirmed received by target recipient session.
   - `READ`: confirmed rendered by recipient.
-  - `FAILED`: explicit rejection by the server. Transport failures retain the original pending command.
+  - `FAILED`: definitive rejection by the server. Transport failures and durability timeouts retain the original pending command.
 - **Idempotency Tagging**: Every outbox item retains its immutable `clientMessageId`. If network ACK is lost after server commit, retransmissions match server deduplication caches without double-posting.
 
 ## Consequences
@@ -63,7 +63,7 @@ sequenceDiagram
 
 For a newly generated send identity, the cache row and exact encoded command are inserted in one SQLite transaction by `persistPendingMessage`. The command's message identifier, conversation, sender, content and attachment summary must match the cache row. An identical pending retry is a no-op; a conflicting identity is rejected. Only a committed local transaction permits the direct send or an offline-queued success result.
 
-The background worker validates the queued command against the corresponding local row before sending. Both direct and background command results use `resolveQueuedMessage`: an explicit success commits the pending status, an explicit rejection marks it failed, and the matching command is consumed atomically. A previously delivered/read state is not downgraded by a later result. An already consumed command is a no-op. Transport failures retain the original bytes, including the client message ID. The transaction is serialized on the storage connection; neither a separate message write nor an independent queue delete is a sufficient commit boundary.
+The background worker validates the queued command against the corresponding local row before sending. Both direct and background command results use `resolveQueuedMessage`: an explicit success commits the pending status, a definitive rejection marks it failed, and the matching command is consumed atomically. A previously delivered/read state is not downgraded by a later result. An already consumed command is a no-op. Transport failures retain the original bytes, including the client message ID. The transaction is serialized on the storage connection; neither a separate message write nor an independent queue delete is a sufficient commit boundary.
 
 The local transaction establishes `message pending iff paired with an outbox item` for newly queued requests until authoritative delivery may advance status while retaining the item. This is not a distributed exactly-once guarantee; server deduplication and authenticated reconnection must also hold. Competing direct/drain sends and complete restart/session-generation reconciliation remain separate concerns. The Java client now opens account/server/device-scoped databases rather than the legacy device-only database. No existing legacy inconsistency is silently repaired by this change.
 
@@ -118,4 +118,23 @@ The loopback integration fixture forwards the actual protocol to a standalone se
 
 ### Composer submission boundary
 
-A local submission receipt is returned only after the pending message row and exact encoded outbox command are durably accepted together. It carries the original message UUID and a separate future for the delivery result. An offline result with sequence zero is an acknowledgment of local queuing, not server commitment. Once the local transaction succeeds, a disconnect, lost response, or later server result cannot make the submitted draft an unsaved draft again; the persisted row/outbox owns its delivery state. An expected account store binds a prepared desktop draft to its original local account before any write. The desktop preserves text and staged metadata on local failure, clears the matching draft only after local acceptance, immediately refreshes the pending message, and scopes later result callbacks to the original client, account store, conversation and latest displayed submission. A native headless Swing test uses real SQLite trigger rejection, a real authenticated connection, and an offline retry carrying the original reply UUID. This does not claim complete background outbox settlement notifications or that every ambiguous server response is retryable; those remain separate boundaries.
+A local submission receipt is returned only after the pending message row and exact encoded outbox command are durably accepted together. It carries the original message UUID and a separate future for the delivery result. An offline result with sequence zero is an acknowledgment of local queuing, not server commitment. Once the local transaction succeeds, a disconnect, lost response, or later server result cannot make the submitted draft an unsaved draft again; the persisted row/outbox owns its delivery state. An expected account store binds a prepared desktop draft to its original local account before any write. The desktop preserves text and staged metadata on local failure, clears the matching draft only after local acceptance, immediately refreshes the pending message, and scopes later result callbacks to the original client, account store, conversation and latest displayed submission. A native headless Swing test uses real SQLite trigger rejection, a real authenticated connection, and an offline retry carrying the original reply UUID. This does not claim complete background outbox settlement notifications or that every ambiguous server response is retryable.
+
+### Uncertain durability results
+
+A `DURABILITY_TIMEOUT` result is not evidence that a message failed to commit.
+The client validates the existing queued identity without deleting or
+downgrading it, leaves the exact command available for authenticated
+reconnection, and reports that delivery remains unconfirmed. A background
+drain stops upon this response rather than retrying continuously on the same
+connection. An explicit domain rejection remains terminal. A later successful
+receipt must still carry the matching message ID and positive assigned
+sequence before settling the SQLite transaction.
+
+The TCP regression intercepts one genuine standalone server success and
+substitutes a timeout result while suppressing the corresponding event for
+that connection. Reauthentication must replay the original bytes and return
+the original successful receipt, not create another server message. This
+tests client behavior when an outcome is uncertain, not a real durability
+failure or replicated crash atomicity. Automatic retries of other error
+classes and recovery without reconnection are separate concerns.

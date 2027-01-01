@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 
 import com.vibe.domain.command.DomainCommandCodec;
 import com.vibe.domain.command.SendMessageCommand;
+import com.vibe.protocol.ErrorCode;
 import com.vibe.protocol.FrameHeader;
 import com.vibe.protocol.FrameType;
 import com.vibe.protocol.ProtocolConstants;
@@ -332,6 +333,8 @@ class VibeClientIntegrationTest {
         private final ServerSocket listener;
         private final AtomicInteger upstreamPort;
         private final boolean dropResult;
+        private final boolean timeoutResult;
+        private final AtomicReference<Socket> timeoutSource = new AtomicReference<>();
         private final AtomicBoolean closed = new AtomicBoolean();
         private final AtomicBoolean armed = new AtomicBoolean();
         private final AtomicLong selectedCorrelation = new AtomicLong(-1L);
@@ -348,8 +351,13 @@ class VibeClientIntegrationTest {
         });
 
         ReceiptProxy(int port, boolean dropResult) throws IOException {
+            this(port, dropResult, false);
+        }
+
+        ReceiptProxy(int port, boolean dropResult, boolean timeoutResult) throws IOException {
             this.upstreamPort = new AtomicInteger(port);
             this.dropResult = dropResult;
+            this.timeoutResult = timeoutResult;
             listener = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
             workers.submit(this::acceptLoop);
         }
@@ -357,6 +365,7 @@ class VibeClientIntegrationTest {
         int port() { return listener.getLocalPort(); }
         void arm() { armed.set(true); }
         void pointTo(int port) { upstreamPort.set(port); }
+        void disconnectPeers() { for (Socket peer : peers) closePeer(peer); }
 
         private void acceptLoop() {
             while (!closed.get()) {
@@ -399,6 +408,8 @@ class VibeClientIntegrationTest {
                             }
                         }
                     }
+                    if (!toServer && timeoutResult && timeoutSource.get() == source
+                            && header.type() == FrameType.CONVERSATION_EVENT) continue;
                     if (!toServer && armed.get() && original.get() != null) {
                         if (header.type() == FrameType.CONVERSATION_EVENT) {
                             // Only one synthetic send is in flight in this fixture.
@@ -407,6 +418,26 @@ class VibeClientIntegrationTest {
                         if (header.type() == FrameType.COMMAND_RESULT
                                 && header.correlationId() == selectedCorrelation.get()) {
                             var result = CommandResultPayload.decode(ByteBuffer.wrap(body));
+                            if (timeoutResult) {
+                                // The provider already committed; inject an ambiguous
+                                // result at the TCP boundary rather than a real server failure.
+                                timeoutSource.set(source);
+                                var failure = CommandResultPayload.failure(ErrorCode.DURABILITY_TIMEOUT.code(),
+                                        "fixture commit outcome unknown".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                                var encoded = failure.encode();
+                                byte[] replacement = new byte[encoded.remaining()];
+                                encoded.get(replacement);
+                                var replacementHeader = FrameHeader.create(FrameType.COMMAND_RESULT,
+                                        header.flags(), header.correlationId(), replacement.length);
+                                var serialized = ByteBuffer.allocate(ProtocolConstants.HEADER_SIZE);
+                                replacementHeader.encode(serialized);
+                                armed.set(false);
+                                output.write(serialized.array());
+                                output.write(replacement);
+                                output.flush();
+                                authoritative.complete(result);
+                                continue;
+                            }
                             if (dropResult) {
                                 armed.set(false);
                                 closePeer(source);
@@ -598,6 +629,121 @@ class VibeClientIntegrationTest {
                     .isEqualTo(result.assignedSeq());
             assertThat(client.storage().getConversation(conv).orElseThrow().lastSeq())
                     .as("Receipt is not a contiguous replay frontier").isZero();
+        }
+    }
+
+    @Test
+    void testAmbiguousDurabilityReplyAfterActualCommitRetainsAndReplaysCommand(@TempDir Path clientDir) throws Exception {
+        try (ReceiptProxy proxy = new ReceiptProxy(tcpPort, false, true)) {
+            var cfg = proxyConfig(proxy, clientDir, "fixture-ambiguous-result");
+            UUID conversation;
+            SendMessageCommand sent;
+            CommandPayload original;
+            CommandResultPayload authoritative;
+            try (VibeClient client = new VibeClient(cfg)) {
+                client.start().get(5, TimeUnit.SECONDS);
+                var auth = client.register("ambiguity", "fixture-pass", "Ambiguous", "Result", "avatar.png")
+                        .get(5, TimeUnit.SECONDS);
+                assertThat(auth.isSuccess()).isTrue();
+                assertThat(client.createConversation(ConversationType.GROUP, "Ambiguous result",
+                        List.of(auth.userId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+                conversation = client.storage().getAllConversations().getFirst().conversationId();
+                proxy.arm();
+                var result = client.sendMessage(conversation, "one committed message", null).get(5, TimeUnit.SECONDS);
+                assertThat(result.errorCode()).isEqualTo(ErrorCode.DURABILITY_TIMEOUT.code());
+                authoritative = proxy.authoritative.get(5, TimeUnit.SECONDS);
+                assertThat(authoritative.isSuccess()).isTrue();
+                original = proxy.original.get();
+                sent = (SendMessageCommand) DomainCommandCodec.decode(ByteBuffer.wrap(original.body()));
+                assertThat(client.storage().getPendingOutbox()).singleElement().satisfies(item -> {
+                    assertThat(item.clientMessageId()).isEqualTo(original.clientMessageId());
+                    assertThat(item.payload()).isEqualTo(original.body());
+                });
+                assertThat(client.storage().getMessages(conversation, 10, 0)).singleElement()
+                        .satisfies(row -> assertThat(row.status()).isEqualTo(MessageDeliveryStatus.PENDING_OUTBOX));
+                assertThat(server.stateMachine().getMessages(conversation, 1, 10)).hasSize(1);
+            }
+            try (VibeClient reopened = new VibeClient(cfg)) {
+                reopened.start().get(5, TimeUnit.SECONDS);
+                assertThat(reopened.login("ambiguity", "fixture-pass").get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+                var replay = proxy.replayed.get(10, TimeUnit.SECONDS);
+                assertThat(replay.clientMessageId()).isEqualTo(original.clientMessageId());
+                assertThat(replay.body()).isEqualTo(original.body());
+                var receipt = proxy.replayedReceipt.get(10, TimeUnit.SECONDS);
+                assertThat(receipt.assignedSeq()).isEqualTo(authoritative.assignedSeq());
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!reopened.storage().getPendingOutbox().isEmpty() && System.nanoTime() < end)
+                    Thread.sleep(10);
+                assertThat(reopened.storage().getPendingOutbox()).isEmpty();
+                assertThat(reopened.storage().getMessages(conversation, 10, 0)).singleElement().satisfies(row -> {
+                    assertThat(row.messageId()).isEqualTo(sent.messageId());
+                    assertThat(row.seqNumber()).isEqualTo(authoritative.assignedSeq());
+                    assertThat(row.status()).isIn(MessageDeliveryStatus.COMMITTED, MessageDeliveryStatus.DELIVERED);
+                });
+                assertThat(server.stateMachine().getMessages(conversation, 1, 10)).singleElement()
+                        .satisfies(row -> assertThat(row.messageId()).isEqualTo(sent.messageId()));
+            }
+        }
+    }
+
+    @Test
+    void testBackgroundDrainPausesOnAmbiguousReceiptUntilReauthentication(@TempDir Path clientDir) throws Exception {
+        try (ReceiptProxy proxy = new ReceiptProxy(tcpPort, false, true)) {
+            var cfg = proxyConfig(proxy, clientDir, "fixture-ambiguous-drain");
+            UUID conversation;
+            byte[] originalBytes;
+            String commandId;
+            try (VibeClient client = new VibeClient(cfg)) {
+                client.start().get(5, TimeUnit.SECONDS);
+                var auth = client.register("ambiguousdrain", "fixture-pass", "Drain", "Fixture", "avatar.png")
+                        .get(5, TimeUnit.SECONDS);
+                assertThat(auth.isSuccess()).isTrue();
+                assertThat(client.createConversation(ConversationType.GROUP, "Drain fixture",
+                        List.of(auth.userId())).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+                conversation = client.storage().getAllConversations().getFirst().conversationId();
+                proxy.disconnectPeers();
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (client.isConnected() && System.nanoTime() < end) Thread.sleep(10);
+                assertThat(client.isConnected()).isFalse();
+                assertThat(client.sendMessage(conversation, "offline drain", null).get(5, TimeUnit.SECONDS).assignedSeq())
+                        .isZero();
+                var item = client.storage().getPendingOutbox().getFirst();
+                originalBytes = item.payload();
+                commandId = item.clientMessageId();
+            }
+            proxy.arm();
+            CommandResultPayload authoritative;
+            try (VibeClient draining = new VibeClient(cfg)) {
+                draining.start().get(5, TimeUnit.SECONDS);
+                assertThat(draining.login("ambiguousdrain", "fixture-pass").get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+                authoritative = proxy.authoritative.get(10, TimeUnit.SECONDS);
+                assertThat(authoritative.isSuccess()).isTrue();
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (draining.storage().getPendingOutbox().stream().anyMatch(item -> item.retryCount() == 0)
+                        && System.nanoTime() < end) Thread.sleep(10);
+                assertThat(draining.storage().getPendingOutbox()).singleElement().satisfies(item -> {
+                    assertThat(item.retryCount()).isEqualTo(1);
+                    assertThat(item.clientMessageId()).isEqualTo(commandId);
+                    assertThat(item.payload()).isEqualTo(originalBytes);
+                });
+                assertThatThrownBy(() -> proxy.replayed.get(250, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+                assertThat(server.stateMachine().getMessages(conversation, 1, 10)).hasSize(1);
+            }
+            try (VibeClient reopened = new VibeClient(cfg)) {
+                reopened.start().get(5, TimeUnit.SECONDS);
+                assertThat(reopened.login("ambiguousdrain", "fixture-pass").get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+                var replay = proxy.replayed.get(10, TimeUnit.SECONDS);
+                assertThat(replay.clientMessageId()).isEqualTo(commandId);
+                assertThat(replay.body()).isEqualTo(originalBytes);
+                assertThat(proxy.replayedReceipt.get(10, TimeUnit.SECONDS).assignedSeq())
+                        .isEqualTo(authoritative.assignedSeq());
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!reopened.storage().getPendingOutbox().isEmpty() && System.nanoTime() < end)
+                    Thread.sleep(10);
+                assertThat(reopened.storage().getPendingOutbox()).isEmpty();
+                assertThat(server.stateMachine().getMessages(conversation, 1, 10)).hasSize(1);
+            }
         }
     }
 }

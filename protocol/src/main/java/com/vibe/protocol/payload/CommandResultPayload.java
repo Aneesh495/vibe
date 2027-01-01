@@ -1,5 +1,7 @@
 package com.vibe.protocol.payload;
 
+import com.vibe.protocol.ErrorCode;
+
 import java.nio.ByteBuffer;
 
 /**
@@ -30,6 +32,14 @@ public record CommandResultPayload(
 
     public boolean isSuccess() {
         return status == STATUS_SUCCESS;
+    }
+
+    /**
+     * A commit timeout cannot establish whether a domain command
+     * reached the durable log; callers must reconcile its original identity.
+     */
+    public boolean isOutcomeUncertain() {
+        return !isSuccess() && errorCode == ErrorCode.DURABILITY_TIMEOUT.code();
     }
 
     public ByteBuffer encode() {

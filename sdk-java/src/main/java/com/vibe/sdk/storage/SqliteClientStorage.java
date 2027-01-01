@@ -388,6 +388,12 @@ public final class SqliteClientStorage implements AutoCloseable {
      * its assigned sequence, even if the conversation event never arrives.
      */
     public synchronized void resolveQueuedMessage(OutboxItem item, CommandResultPayload result) throws SQLException {
+        if (result.isOutcomeUncertain()) {
+            // A timeout is not a terminal rejection. Check the same immutable
+            // identity but preserve the row and command for reconciliation.
+            isCurrentQueuedMessage(item);
+            return;
+        }
         SendMessageCommand send = decodeSend(item);
         long assigned = result.isSuccess() ? result.assignedSeq() : 0L;
         if (result.isSuccess() && (assigned <= 0 || !Arrays.equals(result.payload(),

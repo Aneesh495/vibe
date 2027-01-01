@@ -357,6 +357,8 @@ public final class ChatThreadPanel extends JPanel {
             if (failure != null) {
                 showSendStatus("Saved locally; delivery not confirmed.", true);
                 log.warn("Chat delivery not confirmed", failure);
+            } else if (result.isOutcomeUncertain()) {
+                showSendStatus("Saved locally; retry after reconnection.", true);
             } else if (!result.isSuccess()) {
                 showSendStatus("Saved locally; server did not confirm delivery.", true);
             } else if (result.assignedSeq() == 0) {
