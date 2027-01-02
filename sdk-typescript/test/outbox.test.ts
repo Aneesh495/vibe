@@ -204,7 +204,7 @@ test('damaged conversation cache and malformed/foreign records do not discard th
   assert.equal(restored[0].status, MessageDeliveryStatus.PENDING_OUTBOX);
 });
 
-function deliveredEvent(messageId: string, clientId: string, content: string, seq = 42n, replyTo?: string, badFlag = false): Frame {
+function deliveredEvent(messageId: string, clientId: string, content: string, seq = 42n, replyTo?: string, badFlag = false, extension?: Uint8Array): Frame {
   const body = new ArrayBuffer(16 + BufferUtil.stringByteLength(clientId) +
     BufferUtil.stringByteLength(content) + 2 + (replyTo ? 16 : 0));
   const view = new DataView(body);
@@ -214,7 +214,9 @@ function deliveredEvent(messageId: string, clientId: string, content: string, se
   view.setUint8(offset++, 0);
   view.setUint8(offset++, badFlag ? 2 : replyTo ? 1 : 0);
   if (replyTo) BufferUtil.writeUUID(view, offset, replyTo);
-  const payload = new Uint8Array(body);
+  const payload = new Uint8Array(body.byteLength + (extension?.length ?? 0));
+  payload.set(new Uint8Array(body));
+  if(extension)payload.set(extension,body.byteLength);
   const bytes = new ArrayBuffer(16 + 8 + 16 + 2 + BufferUtil.stringByteLength('alice') +
     8 + BufferUtil.bytesLength(payload));
   const outer = new DataView(bytes);
@@ -1559,4 +1561,51 @@ test('same-account reconnect requests bounded known parent content after authent
   assert.equal(h.sdk.storage.getMessages(conversation)[0].content,'updated offline');
   assert.equal(h.sdk.storage.getAllConversations()[0].lastSeq,10n);
   assert.ok(!sent.some(f=>f.header.type===FrameType.ACKNOWLEDGE));
+});
+
+
+test('negotiated fresh replay installs content version in the send before ACK', async()=>{
+  installStorage();
+  const h=harness('alice');
+  await h.sdk.login('alice','synthetic');
+  const sent:Frame[]=[];
+  Object.assign(h.transport,{send(frame:Frame){sent.push(frame);return true;}});
+  const handshake=(h.sdk as unknown as {sendHandshake():void}).sendHandshake;
+  const grant=async(cap:number)=>{
+    h.setReply(async f=>{
+      const bytes=new Uint8Array(42),v=new DataView(bytes.buffer);
+      v.setUint16(20,16,false);v.setUint32(38,cap,false);
+      if(cap&0x800)assert.equal(new DataView(f.payload.buffer,f.payload.byteOffset,f.payload.byteLength)
+        .getUint32(f.payload.length-4,false)&0x800,0x800);
+      return Frame.create(FrameType.HANDSHAKE_ACK,f.header.correlationId,bytes);
+    });
+    handshake.call(h.sdk);await tick();
+  };
+  const receive=(h.sdk as unknown as {handleIncomingFrame(f:Frame):void}).handleIncomingFrame;
+  const ext=(text:string|null,version=20n,parent=reactionMessage,actor='alice',sendSeq=10n)=>
+    selectedContentFrame(0n,text,version,'alice',actor,parent,sendSeq).payload;
+  const frame=(text:string,addition:Uint8Array)=>deliveredEvent(reactionMessage,'original',text,10n,undefined,false,addition);
+  const rows=()=>h.sdk.storage.getMessages(conversation);
+  const acks=()=>sent.filter(x=>x.header.type===FrameType.ACKNOWLEDGE);
+  await grant(0x400);
+  receive.call(h.sdk,frame('Edited',ext('Edited')));
+  assert.equal(rows().length,0);assert.equal(acks().length,0);
+  await grant(0xC00);
+  for(const bad of [frame('wrong',ext('Edited')),frame('Edited',ext('Edited',20n,'ffffffff-ffff-4fff-8fff-ffffffffffff')),
+    frame('Edited',ext('Edited',20n,reactionMessage,'bob'))]){
+    receive.call(h.sdk,bad);assert.equal(rows().length,0);assert.equal(acks().length,0);
+  }
+  receive.call(h.sdk,frame('Edited',ext('Edited')));
+  assert.equal(rows()[0].content,'Edited');assert.equal(rows()[0].mutationSeq,20n);
+  assert.equal(rows()[0].edited,true);assert.equal(rows()[0].seqNumber,10n);
+  assert.equal(new DataView(acks()[0].payload.buffer,acks()[0].payload.byteOffset).getBigInt64(17,false),10n);
+  receive.call(h.sdk,mutationFrame(25n,'Newer'));
+  receive.call(h.sdk,frame('Edited',ext('Edited')));
+  assert.equal(rows()[0].content,'Newer');assert.equal(rows()[0].mutationSeq,25n);
+  const other='00000000-0000-4000-8000-000000000099';
+  receive.call(h.sdk,deliveredEvent(other,'deleted-original','[Message deleted]',11n,undefined,false,
+    ext(null,30n,other,'moderator',11n)));
+  const deleted=rows().find(row=>row.messageId===other)!;
+  assert.equal(deleted.deleted,true);assert.equal(deleted.mutationSeq,30n);
+  assert.equal(deleted.mutationSender,'moderator');
 });

@@ -6,6 +6,7 @@ import {
   CAP_SELECTED_REACTION_SNAPSHOT,
   CAP_SELECTED_REACTION_RECEIPT,
   CAP_SELECTED_CONTENT_SNAPSHOT,
+  CAP_REPLAY_CONTENT,
   decodeContentSnapshot,
   encodeContentSnapshotRequest,
   handshakeGrantedCapabilities,
@@ -234,7 +235,7 @@ export class VibeClient {
       clientVersionNumber: 1,
       clientVersionString: this.config.clientVersion,
       deviceId: this.config.deviceId,
-      flags: CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT | CAP_SELECTED_CONTENT_SNAPSHOT,
+      flags: CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT | CAP_SELECTED_CONTENT_SNAPSHOT | CAP_REPLAY_CONTENT,
     });
     const frame = Frame.create(FrameType.HANDSHAKE, cid, payload);
     this.send(frame, cid).then(ack => {
@@ -244,7 +245,7 @@ export class VibeClient {
         this.emit('handshakeFailed');
         return;
       }
-      this.grantedCapabilities=handshakeGrantedCapabilities(ack.payload) & (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT | CAP_SELECTED_CONTENT_SNAPSHOT);
+      this.grantedCapabilities=handshakeGrantedCapabilities(ack.payload) & (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT | CAP_SELECTED_CONTENT_SNAPSHOT | CAP_REPLAY_CONTENT);
       this.handshakeGeneration=generation;
       this.emit('handshakeReady');
       this.emit('rawFrame', 'RX', 'HANDSHAKE_ACK', cid.toString(), ack.payload.length, 'Handshake accepted by server');
@@ -810,15 +811,33 @@ export class VibeClient {
           // The durable event identity and original message identity are
           // distinct. The inner UUID reconciles the optimistic message row.
           let body: ReturnType<typeof decodeMessageSentBody>;
-          try { body = decodeMessageSentBody(event.payload); }
+          try { body = decodeMessageSentBody(event.payload, this.isHandshakeReady &&
+            this.isSessionAuthenticated && (this.grantedCapabilities & CAP_REPLAY_CONTENT) !== 0); }
           catch { break; } // Malformed events must not advance delivery ACKs.
-          const { messageId, content, replyToMessageId } = body;
+          const { messageId, content, replyToMessageId, replayContent } = body;
           const existing = this.storage.getMessages(event.conversationId).find(row => row.messageId === messageId);
-          if (existing && (existing.senderId !== event.senderUserId || existing.content !== content ||
+          if (existing && (existing.senderId !== event.senderUserId ||
+              (!replayContent && existing.content !== content) ||
               existing.replyToMessageId !== replyToMessageId ||
               (existing.seqNumber !== 0n && existing.seqNumber !== event.seqNumber))) break;
 
-          this.storage.saveMessage({
+          let staleReplay = false;
+          if (replayContent) {
+            const snapshot = replayContent;
+            if (snapshot.conversationId !== event.conversationId || snapshot.messageId !== messageId ||
+                snapshot.sendSeq !== event.seqNumber || snapshot.senderUserId !== event.senderUserId ||
+                snapshot.replyToMessageId !== replyToMessageId ||
+                (!snapshot.deleted && snapshot.mutationActorUserId !== snapshot.senderUserId) ||
+                content !== (snapshot.deleted ? '[Message deleted]' : snapshot.content)) break;
+            const prior = existing?.mutationSeq;
+            staleReplay = prior !== undefined && prior > snapshot.mutationSeq;
+            if (prior === snapshot.mutationSeq && existing &&
+                (!!existing.deleted !== snapshot.deleted || existing.mutationSender !== snapshot.mutationActorUserId ||
+                 (!snapshot.deleted && existing.content !== snapshot.content))) break;
+            if (!staleReplay && existing?.deleted && prior !== snapshot.mutationSeq) break;
+          }
+
+          if (!staleReplay) this.storage.saveMessage({
             messageId,
             conversationId: event.conversationId,
             senderId: event.senderUserId,
@@ -829,7 +848,14 @@ export class VibeClient {
             status: MessageDeliveryStatus.DELIVERED,
           });
 
-          // Send ACK
+          if (replayContent && !staleReplay) {
+            const applied = this.storage.applyMessageMutation(event.conversationId, messageId,
+              replayContent.mutationActorUserId, replayContent.mutationSeq,
+              replayContent.deleted ? null : replayContent.content);
+            if (applied === 'rejected') break;
+          }
+
+          // Acknowledge the immutable send sequence, never the mutation watermark.
           const ackCid = this.nextCorrelationId();
           const ackPayload = encodeAcknowledge({
             conversationId: event.conversationId,
@@ -839,7 +865,8 @@ export class VibeClient {
           });
           this.transport.send(Frame.create(FrameType.ACKNOWLEDGE, ackCid, ackPayload));
 
-          this.emit('message', event, content);
+          const accepted = this.storage.getMessages(event.conversationId).find(row=>row.messageId===messageId);
+          this.emit('message', event, accepted?.content ?? content);
         } else if (event.eventType === EventType.MESSAGE_EDITED || event.eventType === EventType.MESSAGE_DELETED) {
           let mutation: ReturnType<typeof decodeMessageMutationBody>;
           try { mutation=decodeMessageMutationBody(event.payload,event.eventType===EventType.MESSAGE_DELETED); }
