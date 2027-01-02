@@ -158,7 +158,7 @@ public final class DeliveryEngine implements Closeable {
         Objects.requireNonNull(session, "session must not be null");
         if (knownReactionParents != null && knownReactionParents.size() > 100)
             throw new IllegalArgumentException("Too many reaction parents");
-        List<Message> messages = stateMachine.getMessages(conversationId, fromSeq,
+        List<Message> messages = stateMachine.visibleMessages(conversationId, session.userId(), fromSeq,
                 knownReactionParents == null ? limit : Math.min(limit, 100));
         log.info("Replaying {} committed messages for conversation {} from seq {} to user {}",
                 messages.size(), conversationId, fromSeq, session.userId());

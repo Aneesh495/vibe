@@ -273,6 +273,14 @@ class VibeServerIntegrationTest {
             var session = server.deliveryEngine().sessionRegistry().getSessionsForUser(user).stream()
                     .filter(item -> item.deviceId().equals("snapshot-new")).findFirst().orElseThrow();
             assertThat(session.getCursor(conv)).isZero();
+            second.send(Frame.create(FrameType.SUBSCRIBE, 209L,
+                    new SubscribePayload(conv, Long.MAX_VALUE, 100).encode()));
+            second.send(Frame.create(FrameType.HEARTBEAT, 210L, null));
+            Frame settled = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(settled).isNotNull();
+            assertThat(settled.type()).isEqualTo(FrameType.HEARTBEAT);
+            assertThat(settled.correlationId()).isEqualTo(210L);
+            assertThat(session.getCursor(conv)).isZero();
             second.send(Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST, 202L,
                     new ContentSnapshotRequestPayload(conv, parent).encode()));
             Frame answer = frames.poll(5, TimeUnit.SECONDS);
@@ -328,6 +336,52 @@ class VibeServerIntegrationTest {
             assertThat(ErrorPayload.decode(denied.payload().duplicate()).resolveErrorCode())
                     .isEqualTo(ErrorCode.PROTOCOL_INVALID_STATE);
             noCapability.close();
+        } finally {
+            transport.close();
+        }
+    }
+
+
+    @Test
+    void authenticatedSubscribeCannotReplayMessagesBeforeRestrictedJoin() throws Exception {
+        String reader = "snapshot-user", writer = "history-owner";
+        String hash = com.vibe.domain.auth.PasswordHasher.hashPassword("secret123");
+        for (String user : List.of(reader, writer)) {
+            assertThat(server.durabilityAdapter().executeCommand(new RegisterUserCommand(
+                    UUID.randomUUID(), 1L, user, "dev", "register", user.equals(reader) ? "snapshot" : "owner",
+                    hash, user, "", ""), true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        UUID conv = UUID.randomUUID();
+        assertThat(server.durabilityAdapter().executeCommand(new CreateConversationCommand(
+                UUID.randomUUID(), 2L, writer, "dev", "create", conv, ConversationType.GROUP,
+                "History", List.of(writer)), true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        server.durabilityAdapter().stateMachine().getConversation(conv).setHistoryVisibility(
+                com.vibe.domain.entity.HistoryVisibility.FROM_JOIN);
+        assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(
+                UUID.randomUUID(), 3L, writer, "dev", "hidden", UUID.randomUUID(), conv,
+                "before join", null), true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(1);
+        assertThat(server.durabilityAdapter().executeCommand(new com.vibe.domain.command.AddMemberCommand(
+                UUID.randomUUID(), 4L, writer, "dev", "join", conv, reader,
+                com.vibe.domain.entity.MemberRole.MEMBER), true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(2);
+        assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(
+                UUID.randomUUID(), 5L, writer, "dev", "visible", UUID.randomUUID(), conv,
+                "after join", null), true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(3);
+        NioClientTransport transport = new NioClientTransport();
+        transport.start();
+        try {
+            BlockingQueue<Frame> frames = new LinkedBlockingQueue<>();
+            NioConnection client = snapshotClient(transport, frames, "history-reader", 0);
+            client.send(Frame.create(FrameType.SUBSCRIBE, 301L, new SubscribePayload(conv, 0L, 1).encode()));
+            Frame delivered = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(delivered).isNotNull();
+            assertThat(delivered.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+            assertThat(ConversationEventPayload.decode(delivered.payload().duplicate()).seqNumber()).isEqualTo(3L);
+            client.send(Frame.create(FrameType.HEARTBEAT, 302L, null));
+            Frame heartbeat = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(heartbeat).isNotNull();
+            assertThat(heartbeat.type()).isEqualTo(FrameType.HEARTBEAT);
+            assertThat(heartbeat.correlationId()).isEqualTo(302L);
+            client.close();
         } finally {
             transport.close();
         }

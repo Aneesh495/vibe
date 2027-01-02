@@ -16,6 +16,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -32,7 +33,7 @@ public final class DomainStateMachine {
     private final Map<String, User> usersByUsername = new ConcurrentHashMap<>();
     private final Map<String, User> usersById = new ConcurrentHashMap<>();
     private final Map<UUID, Conversation> conversations = new ConcurrentHashMap<>();
-    private final Map<UUID, Map<Long, Message>> conversationMessages = new ConcurrentHashMap<>();
+    private final Map<UUID, NavigableMap<Long, Message>> conversationMessages = new ConcurrentHashMap<>();
     private final Map<UUID, Message> messagesById = new ConcurrentHashMap<>();
 
     private final SocialGraph socialGraph = new SocialGraph();
@@ -418,7 +419,7 @@ public final class DomainStateMachine {
                 cmd.replyToMessageId()
         );
 
-        conversationMessages.computeIfAbsent(conv.conversationId(), k -> new ConcurrentHashMap<>())
+        conversationMessages.computeIfAbsent(conv.conversationId(), k -> new ConcurrentSkipListMap<>())
                 .put(assignedSeq, message);
         messagesById.put(message.messageId(), message);
         searchIndex.indexMessage(message);
@@ -618,29 +619,48 @@ public final class DomainStateMachine {
         return result;
     }
 
-    public List<Message> getMessages(UUID convId, long fromSeq, int limit) {
-        Map<Long, Message> msgs = conversationMessages.get(convId);
-        if (msgs == null || msgs.isEmpty()) {
-            return Collections.emptyList();
-        }
+    /** Internal ascending message retrieval, inclusive of fromSeq. */
+    public synchronized List<Message> getMessages(UUID convId, long fromSeq, int limit) {
+        return messagePage(convId, fromSeq, limit, null, null);
+    }
 
+    /** Apply current membership, history epoch and block policy before the page limit. */
+    public synchronized List<Message> visibleMessages(
+            UUID convId, String userId, long fromSeq, int limit) {
+        Conversation conversation = conversations.get(convId);
+        if (conversation == null || userId == null || !conversation.isMember(userId)) {
+            return List.of();
+        }
+        if (conversation.historyVisibility() == HistoryVisibility.FROM_JOIN) {
+            ConversationMember member = conversation.getMember(userId);
+            if (member == null || member.joinedSeq() < 0) return List.of();
+            long joinedSeq = member.joinedSeq();
+            fromSeq = Math.max(fromSeq, joinedSeq);
+        }
+        return messagePage(convId, fromSeq, limit, conversation, userId);
+    }
+
+    private List<Message> messagePage(UUID convId, long fromSeq, int limit,
+                                      Conversation conversation, String userId) {
+        NavigableMap<Long, Message> msgs = conversationMessages.get(convId);
+        if (msgs == null || limit <= 0) return List.of();
         List<Message> result = new ArrayList<>();
-        long current = fromSeq;
-        while (result.size() < limit) {
-            Message m = msgs.get(current);
-            if (m != null) {
-                result.add(m);
-            } else if (current > 100_000_000) {
-                break;
-            }
-            current++;
-            if (current > 100_000_000 || (!msgs.containsKey(current) && current > msgs.keySet().stream().max(Long::compare).orElse(0L))) {
-                break;
+        // Sequence numbers are sparse: mutations and membership commands
+        // also consume positions. Seek actual sends rather than walking gaps.
+        for (Message message : msgs.tailMap(fromSeq, true).values()) {
+            if (conversation == null || isVisibleParent(conversation, userId, message)) {
+                result.add(message);
+                if (result.size() == limit) break;
             }
         }
         return result;
     }
 
+    private boolean isVisibleParent(Conversation conversation, String userId, Message message) {
+        return message != null && conversation.conversationId().equals(message.conversationId())
+                && conversation.canAccessHistory(userId, message.seq())
+                && !socialGraph.isBlockedEitherWay(userId, message.senderUserId());
+    }
 
     public record ContentSnapshot(UUID conversationId, UUID messageId, long sendSeq,
                                   long mutationSeq, long watermark, String senderUserId,
@@ -658,9 +678,7 @@ public final class DomainStateMachine {
             return Optional.empty();
         }
         Message message = messagesById.get(parent);
-        if (message == null || !convId.equals(message.conversationId()) ||
-                !conversation.canAccessHistory(userId, message.seq()) ||
-                socialGraph.isBlockedEitherWay(userId, message.senderUserId())) {
+        if (!isVisibleParent(conversation, userId, message)) {
             return Optional.empty();
         }
         long watermark = conversation.currentSeq();
@@ -702,7 +720,7 @@ public final class DomainStateMachine {
         var snapshots = new ArrayList<ReactionSnapshot>();
         for (UUID parent : new LinkedHashSet<>(parents)) {
             Message m = messagesById.get(parent);
-            if (m == null || !convId.equals(m.conversationId()) || m.isDeleted()) continue;
+            if (!isVisibleParent(conversation, userId, m) || m.isDeleted()) continue;
             var actors = new ArrayList<ReactionActor>();
             int bytes = 19;
             boolean complete = true;
@@ -818,7 +836,7 @@ public final class DomainStateMachine {
                         }
                     });
                 }
-                conversationMessages.computeIfAbsent(msg.conversationId(), k -> new ConcurrentHashMap<>())
+                conversationMessages.computeIfAbsent(msg.conversationId(), k -> new ConcurrentSkipListMap<>())
                         .put(msg.seq(), msg);
                 messagesById.put(msg.messageId(), msg);
             }

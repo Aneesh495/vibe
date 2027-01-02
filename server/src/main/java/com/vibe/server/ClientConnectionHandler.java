@@ -259,6 +259,15 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
                 sendError(conn, frame.correlationId(), ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "No visible reaction parent");
             }
         } else if (payload.limit() > 0) {
+            if (payload.lastKnownSeq() == Long.MAX_VALUE) {
+                // No larger signed sequence exists. The selected reaction
+                // parents are independent of the message replay cursor.
+                if (payload.reactionParents() != null) {
+                    deliveryEngine.replayReactionSnapshots(payload.conversationId(), session,
+                            payload.reactionParents());
+                }
+                return;
+            }
             deliveryEngine.replayConversation(payload.conversationId(), payload.lastKnownSeq() + 1, payload.limit(), session, payload.reactionParents());
         }
     }

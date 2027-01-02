@@ -62,14 +62,12 @@ Network sockets can drop after the server commits a message but before the clien
 ## 4. Replay and Resumption Protocol
 
 When a client reconnects after an outage or slow-consumer eviction:
-1. Client sends a `SUBSCRIBE` or `RESUME` frame containing its last acknowledged sequence number (`lastKnownSeq`).
-2. The server verifies that the caller is still an active conversation member.
-3. The server queries committed history:
-   ```java
-   List<Message> messages = stateMachine.getMessages(conversationId, lastKnownSeq + 1, limit);
-   ```
-4. Missed messages are replayed sequentially over the socket.
-5. If the user joined recently and the conversation enforces `HistoryVisibility.FROM_JOIN`, replay filters out all messages committed prior to the user's join sequence.
+1. The client authenticates (or resumes its session token), then sends a `SUBSCRIBE` frame with its last known per-conversation sequence and requested page size.
+2. The domain query checks current membership and the history policy under the state-machine mutation monitor. A FROM_JOIN member with an unknown legacy join sequence cannot read history; otherwise the lower bound is the later of the requested sequence and its committed join sequence. The original send sequence, not a later mutation, determines visibility. A blocked original sender is omitted, consistent with the selected-content and search policy.
+3. The per-conversation ordered send index seeks the inclusive lower bound, visits existing entries in ascending sequence order, and stops after the requested number of **visible** messages. No absent sequence number is enumerated. With n indexed sends and v visited entries, ordered seek and iteration are expected O(log n + v) work with O(page size) result storage; hidden entries can increase v. The signed maximum cursor has no successor, so it replays no messages rather than wrapping.
+4. The wire reconstructs each selected message from its original send identity and current content, then advances the session delivery cursor for those selected send positions. Transport admission failure and client acknowledgment are separate concerns; this does not guarantee a successful enqueue for every selected send. This is not a durable replay of every intervening mutation or membership event. Selected reaction and content snapshots have their own bounded authority rules and do not advance the delivery cursor.
+
+The authorization decision is made at the domain read; this does not assert that a later membership change revokes already selected or queued bytes. A separate live-fanout path remains distinct from this replay contract. Native tests verify prejoin/postjoin, rejoin, blocked sender, visible page limit, authenticated TCP subscription and sparse high sequence without a hard-coded epoch cap.
 
 ### Reply identity during recovery and replay
 
