@@ -2,7 +2,6 @@ package com.vibe.delivery;
 
 import com.vibe.protocol.ErrorCode;
 import com.vibe.protocol.Frame;
-import com.vibe.protocol.FrameHeader;
 import com.vibe.protocol.FrameType;
 import com.vibe.protocol.payload.ErrorPayload;
 import com.vibe.transport.nio.TransportConnection;
@@ -32,6 +31,7 @@ public final class UserSession {
     private final TransportConnection connection;
     private final long connectedAt;
 
+    private final Object queueLock = new Object();
     private final AtomicInteger pendingFrames = new AtomicInteger(0);
     private final AtomicLong pendingBytes = new AtomicLong(0L);
     private final AtomicBoolean isTerminated = new AtomicBoolean(false);
@@ -91,57 +91,66 @@ public final class UserSession {
      * @return true if successfully admitted to the connection queue; false otherwise
      */
     public boolean tryEnqueue(Frame frame, boolean isDurable, DeliveryMetrics metrics) {
-        if (!isConnected()) {
-            return false;
-        }
-
-        int frameSize = frame.header().payloadLength();
-        int currentPending = pendingFrames.get();
-
-        if (currentPending >= DeliveryConstants.MAX_PENDING_DELIVERIES_PER_SESSION) {
-            if (!isDurable) {
-                // Non-durable signal (typing indicator, presence) is safely dropped under pressure
-                metrics.incrementDroppedSignals();
-                log.debug("Dropped transient signal for user {} device {} (queue full: {})",
-                        userId, deviceId, currentPending);
+        int frameSize = frame.totalSize();
+        boolean overflow = false;
+        synchronized (queueLock) {
+            if (!isConnected()) {
                 return false;
-            } else {
-                // Durable event queue overflow: Slow consumer! Disconnect with resumable cursor
-                if (isTerminated.compareAndSet(false, true)) {
-                    metrics.incrementSlowConsumersDisconnected();
-                    log.warn("Slow consumer detected: user {} device {} exceeded queue capacity ({} frames). Disconnecting with cursor...",
-                            userId, deviceId, currentPending);
-
-                    // Send error frame notifying client to resume
-                    ErrorPayload errorPayload = ErrorPayload.fromErrorCode(
-                            ErrorCode.OVERLOAD_SLOW_CONSUMER,
-                            "Client delivery queue overflow; reconnect and resume from cursor"
-                    );
-                    Frame errorFrame = Frame.create(FrameType.ERROR, frame.header().flags(), 0L, errorPayload.encode());
-                    connection.send(errorFrame);
-                    connection.close();
+            }
+            if (pendingFrames.get() >= DeliveryConstants.MAX_PENDING_DELIVERIES_PER_SESSION
+                    || frameSize > DeliveryConstants.MAX_PENDING_BYTES_PER_SESSION - pendingBytes.get()) {
+                if (!isDurable) {
+                    metrics.incrementDroppedSignals();
+                    return false;
                 }
-                return false;
+                if (!isTerminated.compareAndSet(false, true)) {
+                    return false;
+                }
+                overflow = true;
+            } else {
+                pendingFrames.incrementAndGet();
+                pendingBytes.addAndGet(frameSize);
             }
         }
 
-        pendingFrames.incrementAndGet();
-        pendingBytes.addAndGet(frameSize);
-
-        boolean enqueued = connection.send(frame);
-        if (enqueued) {
-            metrics.incrementDelivered();
-            return true;
-        } else {
-            pendingFrames.decrementAndGet();
-            pendingBytes.addAndGet(-frameSize);
+        if (overflow) {
+            metrics.incrementSlowConsumersDisconnected();
+            log.warn("Slow consumer detected: user {} device {} exceeded queue capacity", userId, deviceId);
+            ErrorPayload errorPayload = ErrorPayload.fromErrorCode(
+                    ErrorCode.OVERLOAD_SLOW_CONSUMER,
+                    "Client delivery queue overflow; reconnect and resume from cursor");
+            connection.send(Frame.create(FrameType.ERROR, frame.header().flags(), 0L, errorPayload.encode()));
+            connection.close();
             return false;
+        }
+
+        // Reservation and release are independent of transport callbacks. In
+        // particular, WebSocket completion may run inline with sendTracked.
+        AtomicBoolean released = new AtomicBoolean(false);
+        Runnable release = () -> {
+            if (released.compareAndSet(false, true)) {
+                onFrameDrained(frameSize);
+            }
+        };
+        boolean enqueued = false;
+        try {
+            enqueued = connection.sendTracked(frame, release);
+            if (enqueued) {
+                metrics.incrementDelivered();
+            }
+            return enqueued;
+        } finally {
+            if (!enqueued) {
+                release.run();
+            }
         }
     }
 
-    public void onFrameDrained(int frameSize) {
-        pendingFrames.decrementAndGet();
-        pendingBytes.addAndGet(-frameSize);
+    private void onFrameDrained(int frameSize) {
+        synchronized (queueLock) {
+            pendingFrames.decrementAndGet();
+            pendingBytes.addAndGet(-frameSize);
+        }
     }
 
     public void close() {

@@ -9,7 +9,7 @@ import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSession;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.SocketChannel;
+import java.nio.channels.WritableByteChannel;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 
@@ -45,6 +45,7 @@ public final class SslEngineHandler {
         this.appIn = ByteBuffer.allocate(appBufferSize);
         this.netIn = ByteBuffer.allocate(netBufferSize);
         this.netOut = ByteBuffer.allocate(netBufferSize);
+        this.netOut.limit(0); // empty buffer in read mode between wraps
     }
 
     public SSLEngine sslEngine() {
@@ -65,7 +66,7 @@ public final class SslEngineHandler {
      * @param plainTextConsumer consumer receiving decrypted application bytes ready for decoding
      * @return true if data was processed or handshake progressed
      */
-    public boolean unwrap(SocketChannel channel, ByteBuffer externalNetIn, PlainTextConsumer plainTextConsumer)
+    public synchronized boolean unwrap(WritableByteChannel channel, ByteBuffer externalNetIn, PlainTextConsumer plainTextConsumer)
             throws IOException {
         if (isClosed) {
             return false;
@@ -119,94 +120,137 @@ public final class SslEngineHandler {
      * @param appData cleartext application buffer
      * @param channel destination socket channel
      */
-    public synchronized boolean wrap(ByteBuffer appData, SocketChannel channel) throws IOException {
-        if (isClosed) {
-            return false;
-        }
+    public synchronized boolean hasPendingOutput() {
+        return netOut.hasRemaining()
+                || sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP;
+    }
 
-        while (appData.hasRemaining() || sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
-            netOut.clear();
-            SSLEngineResult result = sslEngine.wrap(appData, netOut);
-            SSLEngineResult.Status status = result.getStatus();
-
-            if (status == SSLEngineResult.Status.OK) {
-                netOut.flip();
-                while (netOut.hasRemaining()) {
-                    if (channel.write(netOut) == 0) {
-                        // Socket buffer full; channel write blocked
-                        return false;
-                    }
-                }
-                processHandshakeStatus(channel, result.getHandshakeStatus());
-            } else if (status == SSLEngineResult.Status.BUFFER_OVERFLOW) {
-                netOut = resizeBuffer(netOut, sslEngine.getSession().getPacketBufferSize() * 2);
-            } else if (status == SSLEngineResult.Status.CLOSED) {
-                isClosed = true;
+    private boolean flushPending(WritableByteChannel channel) throws IOException {
+        while (netOut.hasRemaining()) {
+            if (channel.write(netOut) == 0) {
                 return false;
-            }
-
-            if (!appData.hasRemaining() && sslEngine.getHandshakeStatus() != SSLEngineResult.HandshakeStatus.NEED_WRAP) {
-                break;
             }
         }
         return true;
     }
 
+    public synchronized boolean wrap(ByteBuffer appData, WritableByteChannel channel) throws IOException {
+        if (isClosed || !flushPending(channel)) {
+            return false;
+        }
+        processHandshakeStatus(channel, sslEngine.getHandshakeStatus());
+        if (!flushPending(channel)) {
+            return false;
+        }
+        while (appData.hasRemaining()) {
+            if (sslEngine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_UNWRAP) {
+                return false;
+            }
+            netOut.clear();
+            SSLEngineResult result = sslEngine.wrap(appData, netOut);
+            netOut.flip();
+            SSLEngineResult.Status status = result.getStatus();
+            if (status == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                growOutput();
+                continue;
+            }
+            if (status == SSLEngineResult.Status.CLOSED) {
+                isClosed = true;
+                flushPending(channel);
+                return false;
+            }
+            if (!flushPending(channel)) {
+                // Keep the unread ciphertext in read mode for the next
+                // writable notification, even if appData is exhausted.
+                return false;
+            }
+            processHandshakeStatus(channel, result.getHandshakeStatus());
+            if (!flushPending(channel)) {
+                return false;
+            }
+            if (result.bytesConsumed() == 0 && result.bytesProduced() == 0
+                    && appData.hasRemaining()) {
+                return false;
+            }
+        }
+        return !netOut.hasRemaining();
+    }
+
+    private void growOutput() {
+        int newCapacity = Math.max(netOut.capacity() * 2,
+                sslEngine.getSession().getPacketBufferSize());
+        if (newCapacity > MAX_BUFFER_SIZE) {
+            throw new IllegalStateException("TLS output buffer exceeds bound");
+        }
+        ByteBuffer expanded = ByteBuffer.allocate(newCapacity);
+        expanded.put(netOut);
+        expanded.flip();
+        netOut = expanded;
+    }
+
     /**
-     * Advances handshake state transitions and executes delegated cryptographic tasks.
+     * Advances handshake state transitions and preserves pending ciphertext
+     * across zero-write notifications.
      */
-    public void processHandshakeStatus(SocketChannel channel, SSLEngineResult.HandshakeStatus status) throws IOException {
+    public synchronized void processHandshakeStatus(WritableByteChannel channel, SSLEngineResult.HandshakeStatus status) throws IOException {
+        if (!flushPending(channel)) {
+            return;
+        }
         while (status != SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING
                 && status != SSLEngineResult.HandshakeStatus.FINISHED) {
-
             if (status == SSLEngineResult.HandshakeStatus.NEED_TASK) {
                 Runnable task;
+                // The engine cannot safely resume until its delegated tasks
+                // have completed; execute the tasks in this serialized path.
                 while ((task = sslEngine.getDelegatedTask()) != null) {
-                    taskExecutor.execute(task);
+                    task.run();
                 }
                 status = sslEngine.getHandshakeStatus();
             } else if (status == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
                 netOut.clear();
-                ByteBuffer dummy = ByteBuffer.allocate(0);
-                SSLEngineResult res = sslEngine.wrap(dummy, netOut);
+                SSLEngineResult res = sslEngine.wrap(ByteBuffer.allocate(0), netOut);
                 netOut.flip();
-                while (netOut.hasRemaining()) {
-                    channel.write(netOut);
+                if (res.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                    growOutput();
+                    continue;
+                }
+                if (!flushPending(channel)) {
+                    return;
                 }
                 status = res.getHandshakeStatus();
-            } else if (status == SSLEngineResult.HandshakeStatus.NEED_UNWRAP) {
-                // Must wait for more incoming bytes from the socket
-                break;
+                if (res.getStatus() == SSLEngineResult.Status.CLOSED) {
+                    isClosed = true;
+                    return;
+                }
+                if (status == SSLEngineResult.HandshakeStatus.NEED_WRAP
+                        && res.bytesConsumed() == 0 && res.bytesProduced() == 0) {
+                    return;
+                }
             } else {
                 break;
             }
         }
-
         if (status == SSLEngineResult.HandshakeStatus.FINISHED
                 || status == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING) {
             handshakeFinished = true;
         }
     }
 
-    /**
-     * Closes the TLS session gracefully by transmitting a close_notify alert.
-     */
-    public void close(SocketChannel channel) {
+    /** Best-effort nonblocking close; the connection owns socket teardown. */
+    public synchronized void close(WritableByteChannel channel) {
         if (isClosed) {
             return;
         }
         isClosed = true;
         try {
             sslEngine.closeOutbound();
-            netOut.clear();
-            ByteBuffer dummy = ByteBuffer.allocate(0);
-            SSLEngineResult res = sslEngine.wrap(dummy, netOut);
-            if (res.getStatus() != SSLEngineResult.Status.CLOSED) {
-                netOut.flip();
-                while (netOut.hasRemaining()) {
-                    channel.write(netOut);
-                }
+            if (!flushPending(channel)) {
+                return;
             }
+            netOut.clear();
+            sslEngine.wrap(ByteBuffer.allocate(0), netOut);
+            netOut.flip();
+            flushPending(channel);
         } catch (Exception e) {
             log.debug("Error while sending TLS close_notify: {}", e.getMessage());
         }

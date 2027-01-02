@@ -128,6 +128,9 @@ public final class NioReactor implements Runnable {
                     connection.setState(ConnectionState.HANDSHAKING_TLS);
                     sslHandler.beginHandshake();
                     sslHandler.processHandshakeStatus(channel, sslHandler.sslEngine().getHandshakeStatus());
+                    if (sslHandler.hasPendingOutput()) {
+                        connection.scheduleWriteInterest();
+                    }
                 } else {
                     connection.setState(ConnectionState.HANDSHAKING_PROTOCOL);
                 }

@@ -42,6 +42,11 @@ public final class WsConnection implements TransportConnection {
 
     @Override
     public boolean send(Frame frame) {
+        return sendTracked(frame, null);
+    }
+
+    @Override
+    public boolean sendTracked(Frame frame, Runnable drained) {
         if (isClosed() || !ctx.channel().isActive()) {
             return false;
         }
@@ -51,7 +56,14 @@ public final class WsConnection implements TransportConnection {
             byte[] bytes = new byte[encoded.remaining()];
             encoded.get(bytes);
 
-            ctx.writeAndFlush(new BinaryWebSocketFrame(Unpooled.wrappedBuffer(bytes)));
+            ctx.writeAndFlush(new BinaryWebSocketFrame(Unpooled.wrappedBuffer(bytes)))
+                    .addListener(future -> {
+                        if (future.isSuccess()) {
+                            if (drained != null) drained.run();
+                        } else {
+                            close();
+                        }
+                    });
             return true;
         } catch (Exception e) {
             log.warn("Error sending WebSocket frame to conn {}: {}", connectionId, e.getMessage());

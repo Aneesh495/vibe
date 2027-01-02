@@ -166,6 +166,27 @@ class BackpressureAndSlowConsumerAcceptanceTest {
     }
 
     @Test
+    void testByteLimitAndFailedAdmissionRelease() {
+        InstrumentedConnection conn = new InstrumentedConnection(20);
+        UserSession session = new UserSession("bytes", "device", conn);
+        Frame large = Frame.create(FrameType.CONVERSATION_EVENT, 1L,
+                ByteBuffer.allocate(512 * 1024));
+        int admitted = DeliveryConstants.MAX_PENDING_BYTES_PER_SESSION / large.totalSize();
+        for (int i = 0; i < admitted; i++) {
+            assertThat(session.tryEnqueue(large, true, engine.metrics())).isTrue();
+        }
+        assertThat(session.pendingBytes()).isEqualTo((long)admitted * large.totalSize());
+        assertThat(session.tryEnqueue(large, false, engine.metrics())).isFalse();
+        assertThat(session.isConnected()).isTrue();
+        InstrumentedConnection tiny = new InstrumentedConnection(1);
+        UserSession other = new UserSession("rejected", "device", tiny);
+        assertThat(other.tryEnqueue(large, true, engine.metrics())).isTrue();
+        assertThat(other.tryEnqueue(large, true, engine.metrics())).isFalse();
+        assertThat(other.pendingFrames()).isEqualTo(1);
+        assertThat(other.pendingBytes()).isEqualTo(large.totalSize());
+    }
+
+    @Test
     void testTransientSignalSheddingUnderLoad() {
         InstrumentedConnection conn = new InstrumentedConnection(5000);
         UserSession session = new UserSession("user-fast", "dev-1", conn);

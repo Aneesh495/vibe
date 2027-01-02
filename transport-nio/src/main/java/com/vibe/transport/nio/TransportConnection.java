@@ -13,6 +13,17 @@ public interface TransportConnection {
 
     boolean send(Frame frame);
 
+    /**
+     * Admits a frame and invokes drained exactly once on successful local
+     * transport completion. Rejected or abandoned frames never report a
+     * successful drain. A legacy adapter without a completion signal may
+     * conservatively retain its reservation until the session closes.
+     * This is not a remote application acknowledgment.
+     */
+    default boolean sendTracked(Frame frame, Runnable drained) {
+        return send(frame);
+    }
+
     boolean isOpen();
 
     boolean isClosed();
