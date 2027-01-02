@@ -1032,4 +1032,81 @@ class VibeClientIntegrationTest {
             });
         }
     }
+
+    @Test
+    void liveMessageMutationSurvivesLocalReopenAndKeepsOriginalSendSequence(@TempDir Path clientDir) throws Exception {
+        var cfg = VibeClientConfig.builder().host("127.0.0.1").port(tcpPort).tlsEnabled(false)
+                .deviceId("fixture-content-live").storageDir(clientDir).build();
+        try (var client = new VibeClient(cfg)) {
+            var events = new LinkedBlockingQueue<ConversationEventPayload>();
+            client.addListener(new VibeClientListener() {
+                @Override public void onMessageReceived(ConversationEventPayload event) {
+                    if (event.eventType() == ConversationEventPayload.EVENT_MESSAGE_SENT ||
+                        event.eventType() == ConversationEventPayload.EVENT_MESSAGE_EDITED ||
+                        event.eventType() == ConversationEventPayload.EVENT_MESSAGE_DELETED) events.offer(event);
+                }
+            });
+            client.start().get(5, TimeUnit.SECONDS);
+            var auth = client.register("contentlive","fixture-pass","Content","Fixture","").get(5,TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(client.createConversation(ConversationType.GROUP,"Live content",List.of(auth.userId()))
+                    .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+            var conversation = client.storage().getAllConversations().getFirst().conversationId();
+            assertThat(client.sendMessage(conversation,"original receipt identity",null)
+                    .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+            var sent = events.poll(5,TimeUnit.SECONDS);
+            assertThat(sent).isNotNull();
+            var msg = MessageSentEvent.decode(sent.eventId(),conversation,sent.seqNumber(),
+                    sent.senderUserId(),sent.timestamp(),ByteBuffer.wrap(sent.payload()));
+            var id = msg.messageId();
+            var edit = new com.vibe.domain.command.EditMessageCommand(UUID.randomUUID(),System.currentTimeMillis(),
+                    auth.userId(),cfg.deviceId(),"edit-"+UUID.randomUUID(),id,conversation,"edited content");
+            var editBytes = edit.encode();
+            byte[] editBody = new byte[editBytes.remaining()]; editBytes.get(editBody);
+            var editFrame = com.vibe.protocol.Frame.create(FrameType.COMMAND,900001L,
+                    new CommandPayload(CommandType.EDIT_MESSAGE,edit.clientMessageId(),conversation,editBody).encode());
+            assertThat(CommandResultPayload.decode(client.sendRequest(editFrame,900001L).get(5,TimeUnit.SECONDS)
+                    .payload().duplicate()).isSuccess()).isTrue();
+            var edited = events.poll(5,TimeUnit.SECONDS);
+            assertThat(edited).isNotNull();
+            assertThat(edited.eventType()).isEqualTo(ConversationEventPayload.EVENT_MESSAGE_EDITED);
+            var afterEdit = client.storage().getMessages(conversation,10,0).getFirst();
+            long editCursor = client.storage().getConversation(conversation).orElseThrow().lastSeq();
+            var deletion = new com.vibe.domain.command.DeleteMessageCommand(UUID.randomUUID(),System.currentTimeMillis(),
+                    auth.userId(),cfg.deviceId(),"delete-"+UUID.randomUUID(),id,conversation);
+            var deleteBytes = deletion.encode();
+            byte[] deleteBody = new byte[deleteBytes.remaining()]; deleteBytes.get(deleteBody);
+            var deleteFrame = com.vibe.protocol.Frame.create(FrameType.COMMAND,900002L,
+                    new CommandPayload(CommandType.DELETE_MESSAGE,deletion.clientMessageId(),conversation,deleteBody).encode());
+            assertThat(CommandResultPayload.decode(client.sendRequest(deleteFrame,900002L).get(5,TimeUnit.SECONDS)
+                    .payload().duplicate()).isSuccess()).isTrue();
+            var deleted = events.poll(5,TimeUnit.SECONDS);
+            assertThat(deleted).isNotNull();
+            assertThat(deleted.eventType()).isEqualTo(ConversationEventPayload.EVENT_MESSAGE_DELETED);
+            var db = client.storage().databasePath();
+            String dbName=db.getFileName().toString();
+            try (var reopened = new com.vibe.sdk.storage.SqliteClientStorage(db.getParent(),dbName.substring(0,dbName.length()-3))) {
+                var afterDelete = reopened.getMessages(conversation,10,0).getFirst();
+                assertSoftly(soft -> {
+                    soft.assertThat(afterEdit.content()).as("live edit rendered").isEqualTo("edited content");
+                    soft.assertThat(editCursor).as("edit cursor committed before listener").isEqualTo(edited.seqNumber());
+                    soft.assertThat(afterDelete.content()).as("durable tombstone after reopen").isEqualTo("[Message deleted]");
+                    soft.assertThat(afterDelete.seqNumber()).as("immutable send sequence").isEqualTo(sent.seqNumber());
+                    soft.assertThat(reopened.getConversation(conversation).orElseThrow().lastSeq())
+                            .as("delete cursor committed before listener").isEqualTo(deleted.seqNumber());
+                    soft.assertThat(afterDelete.attachmentId()).isNull();
+                });
+            }
+            // Original receipt identity remains available to the existing outbox
+            // settlement path, not overwritten by presentation edits.
+            try (var conn=DriverManager.getConnection("jdbc:sqlite:"+db.toAbsolutePath());
+                 var query=conn.prepareStatement("SELECT content FROM messages WHERE message_id=?")) {
+                query.setString(1,id.toString());
+                try (var result=query.executeQuery()) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getString(1)).isEqualTo("original receipt identity");
+                }
+            }
+        }
+    }
 }
