@@ -51,6 +51,10 @@ public final class ChatThreadPanel extends JPanel {
     private final JLabel sendStatus = new JLabel(" ");
     private ComposerContext statusContext;
     private UUID statusMessageId;
+    private final JLabel refreshStatus = new JLabel(" ");
+    private ComposerContext refreshContext;
+    private long refreshGeneration;
+    private boolean refreshPending;
 
     private record ComposerContext(VibeClient client, SqliteClientStorage storage, UUID conversationId) {}
     private final JPanel replyBanner = new JPanel(new BorderLayout());
@@ -101,6 +105,9 @@ public final class ChatThreadPanel extends JPanel {
             }
         });
         contextMenu.add(replyItem);
+        JMenuItem refreshItem = new JMenuItem("Refresh message from server");
+        refreshItem.addActionListener(e -> refreshSelectedMessage());
+        contextMenu.add(refreshItem);
         contextMenu.addSeparator();
 
         String[] quickEmojis = {"👍", "❤️", "😂", "🎉", "🔥", "🚀"};
@@ -171,6 +178,10 @@ public final class ChatThreadPanel extends JPanel {
         sendStatus.setFont(VibeDarkTheme.FONT_SMALL);
         sendStatus.setForeground(VibeDarkTheme.TEXT_SECONDARY);
         bottomContainer.add(sendStatus);
+        refreshStatus.setFont(VibeDarkTheme.FONT_SMALL);
+        refreshStatus.setForeground(VibeDarkTheme.TEXT_SECONDARY);
+        refreshStatus.setVisible(false);
+        bottomContainer.add(refreshStatus);
         bottomContainer.add(inputRow);
         add(bottomContainer, BorderLayout.SOUTH);
 
@@ -218,6 +229,13 @@ public final class ChatThreadPanel extends JPanel {
     }
 
     private void onStateChanged() {
+        if (refreshContext != null && !isCurrentComposer(refreshContext)) {
+            refreshGeneration++;
+            refreshPending = false;
+            refreshContext = null;
+            refreshStatus.setText(" ");
+            refreshStatus.setVisible(false);
+        }
         if (statusContext != null && !isCurrentComposer(statusContext)) {
             sendStatus.setText(" ");
             statusContext = null;
@@ -301,6 +319,64 @@ public final class ChatThreadPanel extends JPanel {
     private void showSendStatus(String text, boolean failure) {
         sendStatus.setText(text);
         sendStatus.setForeground(failure ? VibeDarkTheme.STATUS_DANGER : VibeDarkTheme.TEXT_SECONDARY);
+    }
+
+    private void showRefreshStatus(String text, boolean failure) {
+        refreshStatus.setText(text);
+        refreshStatus.setForeground(failure ? VibeDarkTheme.STATUS_DANGER : VibeDarkTheme.TEXT_SECONDARY);
+        refreshStatus.setVisible(true);
+    }
+
+    private void refreshSelectedMessage() {
+        StoredMessage selected = messageList.getSelectedValue();
+        StoredConversation conv = state.getSelectedConversation();
+        VibeClient source = state.getClient();
+        if (selected == null || conv == null || source == null ||
+                !selected.conversationId().equals(conv.conversationId())) return;
+        final ComposerContext context;
+        try {
+            context = new ComposerContext(source, source.storage(), conv.conversationId());
+        } catch (IllegalStateException unavailable) {
+            return;
+        }
+        if (!isCurrentComposer(context)) return;
+        // One deliberately selected message per request. Do not turn list
+        // refresh, account changes or ordinary events into query fan-out.
+        if (refreshPending && context.equals(refreshContext)) return;
+        long generation = ++refreshGeneration;
+        refreshContext = context;
+        refreshPending = false;
+        if (!source.isAuthenticated()) {
+            showRefreshStatus("Offline; reconnect to refresh.", true);
+            return;
+        }
+        if (selected.seqNumber() <= 0 || !selected.replyIdentityKnown()) {
+            showRefreshStatus("Message has no verified server identity yet.", true);
+            return;
+        }
+        refreshPending = true;
+        showRefreshStatus("Checking selected message...", false);
+        source.refreshMessageContent(context.conversationId(), selected.messageId())
+                .whenComplete((applied, failure) -> SwingUtilities.invokeLater(() -> {
+                    if (generation != refreshGeneration || !isCurrentComposer(context)) return;
+                    refreshPending = false;
+                    if (failure != null) {
+                        Throwable cause = failure;
+                        while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null)
+                            cause = cause.getCause();
+                        if (cause instanceof UnsupportedOperationException)
+                            showRefreshStatus("Server does not support selected message refresh.", true);
+                        else
+                            showRefreshStatus("Could not refresh; cached message retained.", true);
+                    } else if (Boolean.TRUE.equals(applied)) {
+                        state.refreshMessagesForSelected();
+                        showRefreshStatus("Message refreshed from server.", false);
+                    } else {
+                        // Unavailable does not mean deleted, nor does it certify
+                        // that this cached content represents the latest state.
+                        showRefreshStatus("No authoritative update available.", false);
+                    }
+                }));
     }
 
     private void sendMessage() {
