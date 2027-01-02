@@ -123,3 +123,50 @@ content and an attachment plus a reply, verify the unchanged identity across
 edit/delete and JSON round trips, and strip or malform historical digest
 fields. Additional controls distinguish semantic fields from retry metadata
 and verify that legacy replay exposes unknown rather than a fabricated digest.
+
+
+## Bounded correlated replay pages
+
+Capability `0x1000` (CAP_REPLAY_PAGE) adds two separate frame types:
+REPLAY_PAGE_REQUEST (`0x12`) and REPLAY_PAGE_RESULT (`0x13`).
+Legacy SUBSCRIBE and all existing mutation extensions are unmodified.
+The request body is a conversation UUID, exclusive send cursor (i64),
+upper sequence fence (i64; zero requests the current committed fence)
+and page limit (i32, 1..100), all big-endian. Requests require an
+authenticated negotiated connection and a nonzero correlation ID.
+
+A page captures at most the requested number of visible send rows under
+the domain monitor; a one-row lookahead establishes whether another
+visible send exists within the same upper fence. Sequence numbers can
+be sparse due to edits and other commands. The continuation is the
+last actual returned send sequence, not the number of rows or the
+conversation watermark. The domain rejects a future fence or inverted
+interval and checks membership, join history and blocks on each request.
+It does not enumerate absent sequence numbers.
+
+The page emits the existing CONVERSATION_EVENT sends with the request
+correlation ID followed by one REPLAY_PAGE_RESULT with the same ID:
+conversation UUID, requested after sequence, effective fence, next
+exclusive send cursor (three i64), count (i32) and strict 0/1 has-more
+flag (u8). A refused frame terminates the session without a terminal
+receipt, so the client cannot mistake incomplete admission for a
+completed page. Neither page admission nor the result advances the
+session's cumulative delivery/ACK cursor. A client must commit all
+correlated rows before advancing its own page cursor.
+
+The fence bounds send positions, not a historical snapshot of content
+or membership: later edits to an already visible parent may be reflected
+and every next request rechecks access. Ordinary live events may
+interleave with correlated page events. A client still needs a distinct
+durable page cursor, a safe live-event reconciliation barrier, original
+identity verification and mutation-aware persistence before negotiating
+this capability. Existing Java and TypeScript SDKs do not yet request it;
+this increment is the authenticated server contract, not a claim that
+automatic catch-up beyond 100 rows is already shipped to clients.
+
+Native server acceptance creates 103 sends with a sparse mutation
+position and receives all 103 across two correlated pages, then
+verifies a later send is excluded by the original fence and can be
+retrieved with a new fence. Tests also cover zero-count termination,
+legacy capability rejection, hidden/blocked rows, and refusal of
+partial admission without a terminal receipt.

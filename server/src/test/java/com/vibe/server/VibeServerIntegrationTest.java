@@ -455,6 +455,109 @@ class VibeServerIntegrationTest {
         }
     }
 
+
+    @Test
+    void negotiatedReplayPagesCoverSparseHistoryWithStableFenceAndNoImplicitCursor() throws Exception {
+        String user = "snapshot-user";
+        assertThat(server.durabilityAdapter().executeCommand(new RegisterUserCommand(UUID.randomUUID(), 10L,
+                user, "dev", "register-page", "snapshot",
+                com.vibe.domain.auth.PasswordHasher.hashPassword("secret123"), "Snapshot", "", ""),
+                true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        UUID conv = UUID.randomUUID(), first = UUID.randomUUID();
+        assertThat(server.durabilityAdapter().executeCommand(new CreateConversationCommand(UUID.randomUUID(),
+                11L, user, "dev", "page-create", conv, ConversationType.GROUP, "Paged", List.of(user)),
+                true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(UUID.randomUUID(),
+                12L, user, "dev", "page-first", first, conv, "Original", null),
+                true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(1L);
+        assertThat(server.durabilityAdapter().executeCommand(new EditMessageCommand(UUID.randomUUID(),
+                13L, user, "dev", "page-edit", first, conv, "Edited"),
+                true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(2L);
+        for (int i = 0; i < 102; i++) {
+            assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(UUID.randomUUID(),
+                    14L+i, user, "dev", "page-" + i, UUID.randomUUID(), conv, "Message " + i, null),
+                    true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(3L+i);
+        }
+        try (NioClientTransport transport = new NioClientTransport()) {
+            transport.start();
+            BlockingQueue<Frame> frames = new LinkedBlockingQueue<>();
+            NioConnection client = snapshotClient(transport, frames, "paged", HandshakeAckPayload.CAP_REPLAY_PAGE);
+            client.send(Frame.create(FrameType.REPLAY_PAGE_REQUEST, 301L,
+                    new ReplayPageRequestPayload(conv, 0, 0, 100).encode()));
+            var left = new java.util.ArrayList<Long>();
+            for (int i = 0; i < 100; i++) left.add(pageEventSequence(frames, 301L, conv));
+            assertThat(left).containsExactlyElementsOf(java.util.stream.LongStream.concat(
+                    java.util.stream.LongStream.of(1L), java.util.stream.LongStream.rangeClosed(3L, 101L))
+                    .boxed().toList());
+            var firstReceipt = pageReceipt(frames, 301L);
+            assertThat(firstReceipt).isEqualTo(new ReplayPageResultPayload(conv, 0, 104, 101, 100, true));
+
+            // Append a send beyond the captured fence, which must not leak
+            // into the remainder of the already bounded catch-up.
+            assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(UUID.randomUUID(),
+                    200L, user, "dev", "beyond-page", UUID.randomUUID(), conv, "Later", null),
+                    true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(105L);
+            client.send(Frame.create(FrameType.REPLAY_PAGE_REQUEST, 302L,
+                    new ReplayPageRequestPayload(conv, firstReceipt.nextAfterSeq(), firstReceipt.watermark(), 100).encode()));
+            assertThat(List.of(pageEventSequence(frames,302L,conv), pageEventSequence(frames,302L,conv),
+                    pageEventSequence(frames,302L,conv))).containsExactly(102L,103L,104L);
+            assertThat(pageReceipt(frames,302L)).isEqualTo(new ReplayPageResultPayload(conv,101,104,104,3,false));
+
+            client.send(Frame.create(FrameType.REPLAY_PAGE_REQUEST, 303L,
+                    new ReplayPageRequestPayload(conv,104,104,100).encode()));
+            assertThat(pageReceipt(frames,303L)).isEqualTo(new ReplayPageResultPayload(conv,104,104,104,0,false));
+            client.send(Frame.create(FrameType.REPLAY_PAGE_REQUEST, 304L,
+                    new ReplayPageRequestPayload(conv,104,0,100).encode()));
+            assertThat(pageEventSequence(frames,304L,conv)).isEqualTo(105L);
+            assertThat(pageReceipt(frames,304L)).isEqualTo(new ReplayPageResultPayload(conv,104,105,105,1,false));
+            var session = server.deliveryEngine().sessionRegistry().getSessionsForUser(user).stream()
+                    .filter(item -> item.deviceId().equals("paged")).findFirst().orElseThrow();
+            assertThat(session.getCursor(conv)).isZero();
+            assertThat(server.durabilityAdapter().stateMachine().getConversation(conv)
+                    .getMember(user).lastDeliveredSeq()).isZero();
+            client.send(Frame.create(FrameType.REPLAY_PAGE_REQUEST, 305L,
+                    new ReplayPageRequestPayload(UUID.randomUUID(),0,0,100).encode()));
+            var error = frames.poll(5,TimeUnit.SECONDS);
+            assertThat(error).isNotNull();
+            assertThat(error.type()).isEqualTo(FrameType.ERROR);
+            assertThat(error.correlationId()).isEqualTo(305L);
+            assertThat(ErrorPayload.decode(error.payload().duplicate()).resolveErrorCode())
+                    .isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER);
+            client.close();
+
+            BlockingQueue<Frame> legacyFrames = new LinkedBlockingQueue<>();
+            NioConnection legacy = snapshotClient(transport, legacyFrames, "legacy-page", 0);
+            legacy.send(Frame.create(FrameType.REPLAY_PAGE_REQUEST, 306L,
+                    new ReplayPageRequestPayload(conv,0,0,100).encode()));
+            var rejected = legacyFrames.poll(5,TimeUnit.SECONDS);
+            assertThat(rejected).isNotNull();
+            assertThat(rejected.type()).isEqualTo(FrameType.ERROR);
+            assertThat(rejected.correlationId()).isEqualTo(306L);
+            assertThat(ErrorPayload.decode(rejected.payload().duplicate()).resolveErrorCode())
+                    .isEqualTo(ErrorCode.PROTOCOL_INVALID_STATE);
+            legacy.close();
+        }
+    }
+
+    private static long pageEventSequence(BlockingQueue<Frame> frames, long correlation, UUID conv) throws Exception {
+        var event = frames.poll(5,TimeUnit.SECONDS);
+        assertThat(event).isNotNull();
+        assertThat(event.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+        assertThat(event.correlationId()).isEqualTo(correlation);
+        var payload = ConversationEventPayload.decode(event.payload().duplicate());
+        assertThat(payload.conversationId()).isEqualTo(conv);
+        assertThat(payload.eventType()).isEqualTo(ConversationEventPayload.EVENT_MESSAGE_SENT);
+        return payload.seqNumber();
+    }
+
+    private static ReplayPageResultPayload pageReceipt(BlockingQueue<Frame> frames, long correlation) throws Exception {
+        var frame = frames.poll(5,TimeUnit.SECONDS);
+        assertThat(frame).isNotNull();
+        assertThat(frame.type()).isEqualTo(FrameType.REPLAY_PAGE_RESULT);
+        assertThat(frame.correlationId()).isEqualTo(correlation);
+        return ReplayPageResultPayload.decode(frame.payload().duplicate());
+    }
+
     private NioConnection snapshotClient(NioClientTransport transport, BlockingQueue<Frame> frames,
                                          String device, int capabilities) throws Exception {
         NioConnection conn = transport.connect("127.0.0.1", tcpPort, (c, frame) ->
