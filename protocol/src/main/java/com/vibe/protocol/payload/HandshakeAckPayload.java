@@ -20,6 +20,12 @@ public record HandshakeAckPayload(
     public static final int CAP_SELECTED_CONTENT_SNAPSHOT = 0x400;
     public static final int CAP_REPLAY_CONTENT = 0x800;
     public static final int CAP_REPLAY_PAGE = 0x1000;
+    public static final int CAP_REPLAY_PAGE_IDENTITY = 0x2000;
+
+    public static boolean hasReplayPageIdentity(int capabilities) {
+        int required = CAP_REPLAY_PAGE | CAP_REPLAY_CONTENT | CAP_REPLAY_PAGE_IDENTITY;
+        return (capabilities & required) == required;
+    }
 
     public HandshakeAckPayload(int serverVersion, int heartbeatIntervalMs, int maxFrameSize,
                                long serverEpochTimestamp, byte[] sessionSalt) {

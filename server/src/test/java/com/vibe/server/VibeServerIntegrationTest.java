@@ -539,6 +539,70 @@ class VibeServerIntegrationTest {
         }
     }
 
+    @Test
+    void identityReplayPagePreservesOriginalSenderDigestWithoutDisclosingItToRecipients() throws Exception {
+        String sender = "snapshot-user", recipient = "recipient-user";
+        for (String user : List.of(sender, recipient)) {
+            String username = user.equals(sender) ? "snapshot" : "recipient";
+            assertThat(server.durabilityAdapter().executeCommand(new RegisterUserCommand(UUID.randomUUID(),10L,
+                    user,"dev","register-"+user,username,
+                    com.vibe.domain.auth.PasswordHasher.hashPassword("secret123"),user,"",""),
+                    true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        UUID conv = UUID.randomUUID(), edited = UUID.randomUUID(), deleted = UUID.randomUUID();
+        assertThat(server.durabilityAdapter().executeCommand(new CreateConversationCommand(UUID.randomUUID(),
+                11L,sender,"dev","identity-create",conv,ConversationType.GROUP,"Identity",List.of(sender,recipient)),
+                true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        var original = new SendMessageCommand(UUID.randomUUID(),12L,sender,"dev","original-1",edited,conv,"Before edit",null);
+        var original2 = new SendMessageCommand(UUID.randomUUID(),13L,sender,"dev","original-2",deleted,conv,"Before deletion",null);
+        for (var cmd : List.of(original, original2)) {
+            assertThat(server.durabilityAdapter().executeCommand(cmd,true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        assertThat(server.durabilityAdapter().executeCommand(new EditMessageCommand(UUID.randomUUID(),14L,
+                sender,"dev","change",edited,conv,"After edit"),true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        assertThat(server.durabilityAdapter().executeCommand(new DeleteMessageCommand(UUID.randomUUID(),15L,
+                sender,"dev","remove",deleted,conv),true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        int capabilities = HandshakeAckPayload.CAP_REPLAY_PAGE | HandshakeAckPayload.CAP_REPLAY_CONTENT |
+                HandshakeAckPayload.CAP_REPLAY_PAGE_IDENTITY;
+        try (NioClientTransport transport = new NioClientTransport()) {
+            transport.start();
+            for (String user : List.of(sender,recipient)) {
+                boolean own = user.equals(sender);
+                var frames = new LinkedBlockingQueue<Frame>();
+                NioConnection client = snapshotClient(transport,frames,"identity-"+user,
+                        capabilities,capabilities,own ? "snapshot" : "recipient");
+                client.send(Frame.create(FrameType.REPLAY_PAGE_REQUEST,401L,
+                        new ReplayPageRequestPayload(conv,0,0,100).encode()));
+                for (int i = 0; i < 2; i++) {
+                    Frame frame = frames.poll(5,TimeUnit.SECONDS);
+                    assertThat(frame).isNotNull();
+                    assertThat(frame.type()).isEqualTo(FrameType.REPLAY_PAGE_ROW);
+                    assertThat(frame.correlationId()).isEqualTo(401L);
+                    var row = ReplayPageRowPayload.decode(frame.payload().duplicate());
+                    var send = row.send();
+                    var body = com.vibe.domain.event.MessageSentEvent.decode(send.eventId(),send.conversationId(),
+                            send.seqNumber(),send.senderUserId(),send.timestamp(),ByteBuffer.wrap(send.payload()));
+                    assertThat(body.messageId()).isEqualTo(i == 0 ? edited : deleted);
+                    assertThat(body.clientMessageId()).isEqualTo(i == 0 ? "original-1" : "original-2");
+                    assertThat(body.content()).isEqualTo(i == 0 ? "After edit" : "[Message deleted]");
+                    assertThat(row.mutation().deleted()).isEqualTo(i == 1);
+                    assertThat(row.originalSendDigest()).isEqualTo(own
+                            ? com.vibe.domain.command.OriginalSendIdentity.digest(i == 0 ? original : original2) : null);
+                }
+                assertThat(pageReceipt(frames,401L)).isEqualTo(new ReplayPageResultPayload(conv,0,4,2,2,false));
+                var session = server.deliveryEngine().sessionRegistry().getSessionsForUser(user).stream()
+                        .filter(item -> item.deviceId().equals("identity-"+user)).findFirst().orElseThrow();
+                assertThat(session.getCursor(conv)).isZero();
+                client.close();
+            }
+            // Without both prerequisite capabilities, the new layout is not granted.
+            var frames = new LinkedBlockingQueue<Frame>();
+            var legacy = snapshotClient(transport,frames,"incomplete-identity",
+                    HandshakeAckPayload.CAP_REPLAY_PAGE_IDENTITY,0,"snapshot");
+            legacy.close();
+        }
+    }
+
     private static long pageEventSequence(BlockingQueue<Frame> frames, long correlation, UUID conv) throws Exception {
         var event = frames.poll(5,TimeUnit.SECONDS);
         assertThat(event).isNotNull();
@@ -560,6 +624,11 @@ class VibeServerIntegrationTest {
 
     private NioConnection snapshotClient(NioClientTransport transport, BlockingQueue<Frame> frames,
                                          String device, int capabilities) throws Exception {
+        return snapshotClient(transport, frames, device, capabilities, capabilities, "snapshot");
+    }
+
+    private NioConnection snapshotClient(NioClientTransport transport, BlockingQueue<Frame> frames,
+                                         String device, int capabilities, int expected, String username) throws Exception {
         NioConnection conn = transport.connect("127.0.0.1", tcpPort, (c, frame) ->
                 frames.offer(frame)).get(5, TimeUnit.SECONDS);
         conn.send(Frame.create(FrameType.HANDSHAKE, 101L,
@@ -568,9 +637,9 @@ class VibeServerIntegrationTest {
         assertThat(ack).isNotNull();
         assertThat(ack.type()).isEqualTo(FrameType.HANDSHAKE_ACK);
         assertThat(HandshakeAckPayload.decode(ack.payload().duplicate()).grantedCapabilities())
-                .isEqualTo(capabilities);
+                .isEqualTo(expected);
         conn.send(Frame.create(FrameType.AUTHENTICATE, 102L,
-                AuthenticatePayload.withPassword("snapshot", "secret123", device).encode()));
+                AuthenticatePayload.withPassword(username, "secret123", device).encode()));
         Frame auth = frames.poll(5, TimeUnit.SECONDS);
         assertThat(auth).isNotNull();
         assertThat(auth.type()).isEqualTo(FrameType.AUTH_RESULT);

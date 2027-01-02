@@ -253,4 +253,48 @@ class PayloadCodecTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+
+    @Test
+    void replayRowVersionAndSectionsAreCanonical() {
+        UUID conv = new UUID(1,2), message = new UUID(3,4), reply = new UUID(5,6);
+        var body = ByteBuffer.allocate(16 + 2 + 1 + 2 + 6 + 1 + 1 + 16);
+        PayloadCodecUtil.writeUUID(body, message);
+        PayloadCodecUtil.writeString(body, "c");
+        PayloadCodecUtil.writeString(body, "Edited");
+        body.put((byte) 0).put((byte) 1);
+        PayloadCodecUtil.writeUUID(body, reply);
+        var send = new ConversationEventPayload(conv,7,new UUID(8,9),
+                ConversationEventPayload.EVENT_MESSAGE_SENT,"alice",10,body.array());
+        var mutation = new ContentSnapshotPayload(conv,message,7,11,12,"alice","alice",reply,13,false,"Edited");
+        String digest = "v1:" + "ab".repeat(32);
+        var row = new ReplayPageRowPayload(send,mutation,digest);
+        var encoded = row.encode();
+        assertThat(encoded.get(0)).isEqualTo((byte)1);
+        assertThat(encoded.getInt(1)).isEqualTo(send.encode().remaining());
+        assertThat(encoded.get(5 + send.encode().remaining() + 4 + mutation.encode().remaining())).isEqualTo((byte)1);
+        var decoded = ReplayPageRowPayload.decode(encoded.duplicate());
+        assertThat(decoded.send().encode()).isEqualTo(send.encode());
+        assertThat(decoded.mutation()).isEqualTo(mutation);
+        assertThat(decoded.originalSendDigest()).isEqualTo(digest);
+        var unknown = ReplayPageRowPayload.decode(new ReplayPageRowPayload(send,mutation,null).encode());
+        assertThat(unknown.originalSendDigest()).isNull();
+
+        byte[] bytes = new byte[encoded.remaining()];
+        encoded.get(bytes);
+        for (int length = 0; length < bytes.length; length++) {
+            int n = length;
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    ReplayPageRowPayload.decode(ByteBuffer.wrap(java.util.Arrays.copyOf(bytes,n))))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var trailing = ByteBuffer.allocate(bytes.length+1).put(bytes).put((byte)0).flip();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ReplayPageRowPayload.decode(trailing))
+                .isInstanceOf(IllegalArgumentException.class);
+        var badVersion = ByteBuffer.wrap(bytes.clone()); badVersion.put(0,(byte)2);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ReplayPageRowPayload.decode(badVersion))
+                .isInstanceOf(IllegalArgumentException.class);
+        var mismatched = new ContentSnapshotPayload(conv,new UUID(99,0),7,11,12,"alice","alice",reply,13,false,"Edited");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ReplayPageRowPayload(send,mismatched,digest))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }
