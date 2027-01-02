@@ -662,6 +662,31 @@ public final class DomainStateMachine {
                 && !socialGraph.isBlockedEitherWay(userId, message.senderUserId());
     }
 
+    /**
+     * Resolve recipients for queued message-bearing events at fanout time.
+     * Mutation sequence numbers do not move an older parent across a join,
+     * and a later block applies to the parent's original sender.
+     */
+    public synchronized List<String> deliveryRecipients(DomainEvent event) {
+        Conversation conversation = conversations.get(event.conversationId());
+        if (conversation == null) return List.of();
+        UUID parentId = null;
+        if (event instanceof MessageSentEvent sent) parentId = sent.messageId();
+        else if (event instanceof MessageEditedEvent edited) parentId = edited.messageId();
+        else if (event instanceof MessageDeletedEvent deleted) parentId = deleted.messageId();
+        else if (event instanceof ReactionAddedEvent added) parentId = added.messageId();
+        else if (event instanceof ReactionRemovedEvent removed) parentId = removed.messageId();
+
+        Message parent = parentId == null ? null : messagesById.get(parentId);
+        var recipients = new ArrayList<String>();
+        for (ConversationMember member : conversation.members().values()) {
+            if (parentId == null || isVisibleParent(conversation, member.userId(), parent)) {
+                recipients.add(member.userId());
+            }
+        }
+        return List.copyOf(recipients);
+    }
+
     public record ContentSnapshot(UUID conversationId, UUID messageId, long sendSeq,
                                   long mutationSeq, long watermark, String senderUserId,
                                   String mutationActorUserId, UUID replyToMessageId,

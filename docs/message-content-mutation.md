@@ -36,8 +36,9 @@ legacy snapshot with a missing member join sequence does not fabricate a
 join time; it cannot authorize FROM_JOIN history. Legacy snapshots missing
 the policy retain the original default ALL behavior because no historical
 policy is recoverable from those bytes. The same boundary applies to search, cursor-based send-message replay,
-and selected reaction/content queries. Live queued fanout is a separate
-path, and the send replay is not a complete mutation-event replay.
+and selected reaction/content queries. Message-bearing live fanout uses the original parent boundary as well,
+including edits, deletions and reaction mutations. This does not revoke
+bytes already queued, nor make send replay a complete mutation-event replay.
 
 ## Selected content query
 
