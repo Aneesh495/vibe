@@ -61,3 +61,18 @@ covers the server-side protocol. The TypeScript/browser SDK also negotiates
 the capability and applies a bounded reconnect refresh for known committed
 parents. Fresh replay without prior parent state and Java SDK parity remain
 separate concerns.
+
+
+### Selective desktop refresh
+
+The Java desktop chat exposes **Refresh message from server** on a selected
+committed message with verified reply identity. It issues at most one
+in-flight request per panel, even while selections change; scrolling,
+rendering, ordinary message events and list refreshes do not issue snapshot
+requests. A positive response updates the current message projection without
+advancing the delivery cursor. Unavailable content is reported as
+"No authoritative update available", not as a deletion or proof of freshness.
+A session or conversation change invalidates the UI completion, preventing an
+older selection from repopulating or relabeling the current chat. This is
+explicit recovery for known messages, not automatic reconciliation of an
+entire history, unseen messages, or every reconnect.

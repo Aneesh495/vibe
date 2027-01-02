@@ -164,4 +164,120 @@ class ChatSubmissionTest {
             if (!stopped) server.close();
         }
     }
+
+    private static JMenuItem menuItem(JList<?> messages,String text) {
+        for (Component c:messages.getComponentPopupMenu().getComponents())
+            if (c instanceof JMenuItem item && text.equals(item.getText())) return item;
+        return null;
+    }
+
+    private static void await(java.util.function.BooleanSupplier condition) throws Exception {
+        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(8);
+        var matched=new java.util.concurrent.atomic.AtomicBoolean();
+        do {
+            SwingUtilities.invokeAndWait(() -> matched.set(condition.getAsBoolean()));
+            if (matched.get()) return;
+            Thread.sleep(20);
+        } while (System.nanoTime()<end);
+        assertThat(matched.get()).isTrue();
+    }
+
+    private static void edit(VibeClient owner,java.util.UUID conv,java.util.UUID message,long correlation,
+                             String text) throws Exception {
+        var cmd=new com.vibe.domain.command.EditMessageCommand(java.util.UUID.randomUUID(),
+                System.currentTimeMillis(),owner.authenticatedUserId(),owner.config().deviceId(),
+                "desktop-edit-"+java.util.UUID.randomUUID(),message,conv,text);
+        var encoded=cmd.encode(); byte[] payload=new byte[encoded.remaining()]; encoded.get(payload);
+        var frame=com.vibe.protocol.Frame.create(com.vibe.protocol.FrameType.COMMAND,correlation,
+                new com.vibe.protocol.payload.CommandPayload(com.vibe.protocol.payload.CommandType.EDIT_MESSAGE,
+                        cmd.clientMessageId(),conv,payload).encode());
+        assertThat(com.vibe.protocol.payload.CommandResultPayload.decode(
+                owner.sendRequest(frame,correlation).get(5,TimeUnit.SECONDS).payload().duplicate()).isSuccess()).isTrue();
+    }
+
+    @Test
+    void desktopSelectedRefreshUsesRealOfflineEditAndDiscardsStaleUiCompletion(@TempDir Path dir) throws Exception {
+        int tcp=freePort(),ws=freePort();
+        try (var server=new VibeServer(VibeServerConfig.builder().mode(VibeServerConfig.ServerMode.STANDALONE)
+                .tcpPort(tcp).wsPort(ws).tlsEnabled(false).storageDir(dir.resolve("server")).deliveryLanes(2).build())) {
+            server.start();
+            var ownerCfg=VibeClientConfig.builder().host("127.0.0.1").port(tcp).tlsEnabled(false)
+                    .deviceId("desktop-refresh-owner").storageDir(dir.resolve("owner")).build();
+            var readerCfg=VibeClientConfig.builder().host("127.0.0.1").port(tcp).tlsEnabled(false)
+                    .deviceId("desktop-refresh-reader").storageDir(dir.resolve("reader")).build();
+            try (var owner=new VibeClient(ownerCfg)) {
+                owner.start().get(5,TimeUnit.SECONDS);
+                var auth=owner.register("desktoprefresh","fixture-pass","Desktop","Refresh","").get(5,TimeUnit.SECONDS);
+                assertThat(auth.isSuccess()).isTrue();
+                assertThat(owner.createConversation(ConversationType.GROUP,"Refresh fixture",List.of(auth.userId()))
+                        .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                var conv=owner.storage().getAllConversations().getFirst();
+                java.util.UUID changed,unchanged,switched;
+                long before;
+                try (var reader=new VibeClient(readerCfg)) {
+                    reader.start().get(5,TimeUnit.SECONDS);
+                    assertThat(reader.login("desktoprefresh","fixture-pass").get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                    reader.storage().saveConversation(new com.vibe.sdk.storage.StoredConversation(conv.conversationId(),
+                            ConversationType.GROUP,"Refresh fixture",1L,0L,0));
+                    var one=owner.submitMessage(conv.conversationId(),"original",null,null);
+                    assertThat(one.result().get(5,TimeUnit.SECONDS).isSuccess()).isTrue(); changed=one.messageId();
+                    var two=owner.submitMessage(conv.conversationId(),"unchanged",null,null);
+                    assertThat(two.result().get(5,TimeUnit.SECONDS).isSuccess()).isTrue(); unchanged=two.messageId();
+                    var three=owner.submitMessage(conv.conversationId(),"switch original",null,null);
+                    assertThat(three.result().get(5,TimeUnit.SECONDS).isSuccess()).isTrue(); switched=three.messageId();
+                    long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(8);
+                    while (reader.storage().getMessages(conv.conversationId(),10,0).size()!=3 && System.nanoTime()<end)
+                        Thread.sleep(20);
+                    assertThat(reader.storage().getMessages(conv.conversationId(),10,0)).hasSize(3);
+                    before=reader.storage().getConversation(conv.conversationId()).orElseThrow().lastSeq();
+                }
+                edit(owner,conv.conversationId(),changed,910001L,"offline edited");
+                edit(owner,conv.conversationId(),switched,910002L,"switch edited");
+                try (var reader=new VibeClient(readerCfg)) {
+                    reader.start().get(5,TimeUnit.SECONDS);
+                    assertThat(reader.login("desktoprefresh","fixture-pass").get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                    assertThat(reader.storage().getConversation(conv.conversationId()).orElseThrow().lastSeq()).isEqualTo(before);
+                    DesktopState state=new DesktopState();
+                    AtomicReference<ChatThreadPanel> panelRef=new AtomicReference<>();
+                    SwingUtilities.invokeAndWait(() -> {
+                        state.setClient(reader); panelRef.set(new ChatThreadPanel(state));
+                        state.selectConversation(conv);
+                    });
+                    await(() -> state.getMessageListModel().size()==3);
+                    ChatThreadPanel panel=panelRef.get();
+                    JList<?> messages=find(panel,JList.class);
+                    assertThat(messages).isNotNull();
+                    JMenuItem refresh=menuItem(messages,"Refresh message from server");
+                    assertThat(refresh).as("Desktop exposes a deliberate selected-message refresh").isNotNull();
+                    SwingUtilities.invokeAndWait(() -> { messages.setSelectedIndex(0); refresh.doClick(); });
+                    await(() -> labelContains(panel,"Message refreshed from server") &&
+                            state.getMessageListModel().size()==3 &&
+                            state.getMessageListModel().getElementAt(0).content().equals("offline edited"));
+                    SwingUtilities.invokeAndWait(() ->
+                            assertThat(state.getMessageListModel().getElementAt(1).messageId()).isEqualTo(unchanged));
+                    assertThat(reader.storage().getConversation(conv.conversationId()).orElseThrow().lastSeq()).isEqualTo(before);
+                    SwingUtilities.invokeAndWait(() -> { messages.setSelectedIndex(1); refresh.doClick(); });
+                    await(() -> labelContains(panel,"No authoritative update available"));
+                    SwingUtilities.invokeAndWait(() ->
+                            assertThat(state.getMessageListModel().getElementAt(1).content()).isEqualTo("unchanged"));
+                    SwingUtilities.invokeAndWait(() -> {
+                        messages.setSelectedIndex(2); refresh.doClick();
+                        state.selectConversation(null);
+                    });
+                    long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(8);
+                    while (reader.storage().getMessages(conv.conversationId(),10,0).stream()
+                            .noneMatch(row -> row.messageId().equals(switched) && row.content().equals("switch edited"))
+                            && System.nanoTime()<until) Thread.sleep(20);
+                    assertThat(reader.storage().getMessages(conv.conversationId(),10,0).stream()
+                            .anyMatch(row -> row.messageId().equals(switched) && row.content().equals("switch edited"))).isTrue();
+                    SwingUtilities.invokeAndWait(() -> {
+                        assertThat(state.getSelectedConversation()).isNull();
+                        assertThat(state.getMessageListModel().size()).isZero();
+                        assertThat(labelContains(panel,"Message refreshed from server")).isFalse();
+                    });
+                    assertThat(reader.storage().getConversation(conv.conversationId()).orElseThrow().lastSeq()).isEqualTo(before);
+                }
+            }
+        }
+    }
 }
