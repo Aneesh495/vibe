@@ -89,6 +89,7 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
                 case COMMAND -> handleCommand(conn, frame);
                 case SUBSCRIBE -> handleSubscribe(conn, frame);
                 case CONTENT_SNAPSHOT_REQUEST -> handleContentSnapshot(conn, frame);
+                case REPLAY_PAGE_REQUEST -> handleReplayPage(conn, frame);
                 case ACKNOWLEDGE -> handleAcknowledge(conn, frame);
                 case RESUME -> handleResume(conn, frame);
                 case HEARTBEAT -> handleHeartbeat(conn, frame);
@@ -121,7 +122,7 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
                 payload.capabilities() & (HandshakeAckPayload.CAP_SELECTED_REACTION_SNAPSHOT |
                          HandshakeAckPayload.CAP_SELECTED_REACTION_RECEIPT |
                          HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT |
-                         HandshakeAckPayload.CAP_REPLAY_CONTENT)
+                         HandshakeAckPayload.CAP_REPLAY_CONTENT | HandshakeAckPayload.CAP_REPLAY_PAGE)
         );
 
         conn.setNegotiatedCapabilities(ack.grantedCapabilities());
@@ -273,6 +274,32 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
         }
     }
 
+
+    private void handleReplayPage(TransportConnection conn, Frame frame) {
+        if (conn.userId() == null) {
+            sendError(conn, frame.correlationId(), ErrorCode.AUTH_FORBIDDEN, "Not authenticated");
+            return;
+        }
+        if ((conn.negotiatedCapabilities() & HandshakeAckPayload.CAP_REPLAY_PAGE) == 0 ||
+                frame.correlationId() == 0) {
+            sendError(conn, frame.correlationId(), ErrorCode.PROTOCOL_INVALID_STATE, "Replay page not negotiated or uncorrelated");
+            return;
+        }
+        var request = ReplayPageRequestPayload.decode(frame.payload().duplicate());
+        UserSession session = deliveryEngine.sessionRegistry().getSessionByConnectionId(conn.connectionId());
+        if (session == null || !session.userId().equals(conn.userId())) {
+            sendError(conn, frame.correlationId(), ErrorCode.AUTH_FORBIDDEN, "No active session");
+            return;
+        }
+        boolean includeMutation = (conn.negotiatedCapabilities() & HandshakeAckPayload.CAP_REPLAY_CONTENT) != 0;
+        var page = durabilityAdapter.stateMachine().visibleReplayPage(request.conversationId(),
+                session.userId(), request.afterSeq(), request.watermark(), request.limit(), includeMutation);
+        if (page.isEmpty()) {
+            sendError(conn, frame.correlationId(), ErrorCode.DOMAIN_NOT_A_MEMBER, "Not a conversation member");
+            return;
+        }
+        deliveryEngine.enqueueReplayPage(page.get(), session, frame.correlationId());
+    }
 
     private void handleContentSnapshot(TransportConnection conn, Frame frame) {
         if (conn.userId() == null) {

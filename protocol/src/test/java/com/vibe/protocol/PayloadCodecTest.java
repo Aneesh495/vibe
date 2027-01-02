@@ -220,4 +220,37 @@ class PayloadCodecTest {
         var request = new ContentSnapshotRequestPayload(conv,parent);
         assertThat(request.encode()).isEqualTo(ByteBuffer.wrap(java.util.Arrays.copyOf(hex,32)));
     }
+    @Test
+    void replayPageCodecsUseFixedCanonicalIntervalsAndRejectMalformedResults() {
+        UUID conv = new UUID(0,1);
+        var request = new ReplayPageRequestPayload(conv,5,10,100);
+        assertThat(request.encode()).isEqualTo(ByteBuffer.wrap(java.util.HexFormat.of().parseHex(
+                "000000000000000000000000000000010000000000000005000000000000000a00000064")));
+        assertThat(ReplayPageRequestPayload.decode(request.encode())).isEqualTo(request);
+        var result = new ReplayPageResultPayload(conv,5,10,9,2,true);
+        assertThat(ReplayPageResultPayload.decode(result.encode())).isEqualTo(result);
+        assertThat(result.encode()).isEqualTo(ByteBuffer.wrap(java.util.HexFormat.of().parseHex(
+                "000000000000000000000000000000010000000000000005000000000000000a00000000000000090000000201")));
+        for (int len : new int[]{0,35,37}) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> ReplayPageRequestPayload.decode(ByteBuffer.allocate(len)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        for (int len : new int[]{0,44,46}) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> ReplayPageResultPayload.decode(ByteBuffer.allocate(len)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var badFlag=result.encode();
+        badFlag.put(44,(byte)2);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ReplayPageResultPayload.decode(badFlag))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ReplayPageRequestPayload(conv,0,0,101))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ReplayPageRequestPayload(conv,9,8,1))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ReplayPageResultPayload(conv,5,10,5,0,true))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ReplayPageResultPayload(conv,5,10,10,1,true))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
 }

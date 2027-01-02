@@ -20,7 +20,9 @@ public enum FrameType {
     CANCEL((byte) 0x0E),
     ERROR((byte) 0x0F),
     CONTENT_SNAPSHOT_REQUEST((byte) 0x10),
-    CONTENT_SNAPSHOT_RESULT((byte) 0x11);
+    CONTENT_SNAPSHOT_RESULT((byte) 0x11),
+    REPLAY_PAGE_REQUEST((byte) 0x12),
+    REPLAY_PAGE_RESULT((byte) 0x13);
 
     private final byte code;
 

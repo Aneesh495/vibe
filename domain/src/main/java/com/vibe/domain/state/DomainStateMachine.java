@@ -681,18 +681,62 @@ public final class DomainStateMachine {
             UUID conversationId, String userId, long fromSeq, int limit, boolean includeMutation) {
         var rows = new ArrayList<ReplayProjection>();
         for (Message message : visibleMessages(conversationId, userId, fromSeq, limit)) {
-            var mutation = includeMutation
-                    ? contentSnapshot(conversationId, userId, message.messageId()).orElse(null)
-                    : null;
-            // Capture the send identity and current content together so a
-            // concurrent edit cannot mix incompatible bodies and versions.
-            var send = new MessageSentEvent(UUID.randomUUID(), conversationId, message.seq(),
-                    message.senderUserId(), message.sentAt(), message.messageId(),
-                    message.clientMessageId(), message.content(), message.attachment(),
-                    message.replyToMessageId());
-            rows.add(new ReplayProjection(send, mutation, message.originalSendDigest()));
+            rows.add(captureReplayProjection(message, userId, includeMutation));
         }
         return rows;
+    }
+
+    private ReplayProjection captureReplayProjection(Message message, String userId, boolean includeMutation) {
+        var mutation = includeMutation
+                ? contentSnapshot(message.conversationId(), userId, message.messageId()).orElse(null)
+                : null;
+        var send = new MessageSentEvent(UUID.randomUUID(), message.conversationId(), message.seq(),
+                message.senderUserId(), message.sentAt(), message.messageId(),
+                message.clientMessageId(), message.content(), message.attachment(),
+                message.replyToMessageId());
+        return new ReplayProjection(send, mutation, message.originalSendDigest());
+    }
+
+    public record ReplayPage(UUID conversationId, long afterSeq, long watermark,
+                             long nextAfterSeq, List<ReplayProjection> messages, boolean hasMore) {
+        public ReplayPage { messages = List.copyOf(messages); }
+    }
+
+    /**
+     * A stable upper send-sequence fence for bounded catch-up. Authorization
+     * is evaluated for each page; the watermark is a sequence fence, not a
+     * frozen content version. A sparse index seeks directly to actual sends.
+     */
+    public synchronized Optional<ReplayPage> visibleReplayPage(UUID conversationId, String userId,
+            long afterSeq, long requestedWatermark, int limit, boolean includeMutation) {
+        if (afterSeq < 0 || requestedWatermark < 0 || limit < 1 || limit > 100) {
+            throw new IllegalArgumentException("Invalid replay page interval");
+        }
+        Conversation conversation = conversations.get(conversationId);
+        if (conversation == null || userId == null || !conversation.isMember(userId)) {
+            return Optional.empty();
+        }
+        long watermark = requestedWatermark == 0 ? conversation.currentSeq() : requestedWatermark;
+        if (afterSeq > watermark || watermark > conversation.currentSeq()) {
+            throw new IllegalArgumentException("Replay watermark outside committed history");
+        }
+        List<ReplayProjection> projections = new ArrayList<>(limit);
+        long next = afterSeq;
+        boolean more = false;
+        NavigableMap<Long, Message> rows = conversationMessages.get(conversationId);
+        if (rows != null) {
+            for (Message message : rows.tailMap(afterSeq, false).values()) {
+                if (message.seq() > watermark) break;
+                if (!isVisibleParent(conversation, userId, message)) continue;
+                if (projections.size() == limit) {
+                    more = true; // actual next visible send exists inside the fence
+                    break;
+                }
+                projections.add(captureReplayProjection(message, userId, includeMutation));
+                next = message.seq();
+            }
+        }
+        return Optional.of(new ReplayPage(conversationId, afterSeq, watermark, next, projections, more));
     }
 
     private List<Message> messagePage(UUID convId, long fromSeq, int limit,

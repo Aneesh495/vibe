@@ -624,4 +624,38 @@ class DeliveryEngineTest {
         assertThat(session.getCursor(conv)).isEqualTo(boundary + 1);
         assertThat(stateMachine.getMessages(conv, boundary, 100)).hasSize(1);
     }
+    @Test
+    void replayPageRechecksVisibilityAndDoesNotAdvanceCursorOnPartialAdmission() throws Exception {
+        var f = restrictedReplayFixture();
+        var first = stateMachine.visibleReplayPage(f.conv(),"bob",0,0,1,false).orElseThrow();
+        assertThat(first.messages()).extracting(row -> row.send().messageId()).containsExactly(f.visible());
+        assertThat(first.nextAfterSeq()).isEqualTo(f.visibleSeq());
+        // A blocked row after the visible row is not a continuation.
+        assertThat(first.hasMore()).isFalse();
+        assertThat(stateMachine.visibleReplayPage(f.conv(),"unknown",0,0,100,false)).isEmpty();
+        for (int i=0;i<2;i++)
+            assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(),8L+i,"alice","dev",
+                    "paged-later-"+i,UUID.randomUUID(),f.conv(),"later",null)).isSuccess()).isTrue();
+        var multi=stateMachine.visibleReplayPage(f.conv(),"bob",0,0,100,false).orElseThrow();
+        assertThat(multi.messages()).hasSize(3);
+        var peer = new MockTransportConnection() {
+            private int attempts;
+            @Override public boolean send(Frame frame) {
+                if (frame.type() == FrameType.CONVERSATION_EVENT && ++attempts == 2) return false;
+                return super.send(frame);
+            }
+        };
+        var session = new UserSession("bob","dev",peer);
+        engine.enqueueReplayPage(multi,session,91L);
+        assertThat(peer.allFrames()).hasSize(1);
+        assertThat(peer.allFrames().get(0).correlationId()).isEqualTo(91L);
+        assertThat(session.getCursor(f.conv())).isZero();
+        assertThat(session.isConnected()).isFalse();
+        // Reauthorization occurs on the next page after a membership change.
+        assertThat(stateMachine.apply(new com.vibe.domain.command.RemoveMemberCommand(
+                UUID.randomUUID(),11L,"alice","dev","remove-page",f.conv(),"bob")).isSuccess()).isTrue();
+        assertThat(stateMachine.visibleReplayPage(f.conv(),"bob",first.nextAfterSeq(),
+                first.watermark(),100,false)).isEmpty();
+    }
+
 }

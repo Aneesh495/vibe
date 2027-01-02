@@ -10,6 +10,7 @@ import com.vibe.protocol.FrameType;
 import com.vibe.protocol.payload.ConversationEventPayload;
 import com.vibe.protocol.payload.ContentSnapshotPayload;
 import com.vibe.protocol.payload.HandshakeAckPayload;
+import com.vibe.protocol.payload.ReplayPageResultPayload;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -185,6 +186,25 @@ public final class DeliveryEngine implements Closeable {
             messages.forEach(m -> parents.add(m.send().messageId()));
             replayReactionSnapshots(conversationId, session, parents);
         }
+    }
+
+    /**
+     * Send a finite captured page with one correlated terminal receipt.
+     * Page admission does not move cumulative delivery/ACK state.
+     */
+    public void enqueueReplayPage(DomainStateMachine.ReplayPage page, UserSession session, long correlationId) {
+        for (var projection : page.messages()) {
+            Frame event = toReplayFrame(projection);
+            Frame correlated = Frame.create(FrameType.CONVERSATION_EVENT, correlationId, event.payload().duplicate());
+            if (!session.tryEnqueue(correlated, true, metrics)) {
+                session.close();
+                return;
+            }
+        }
+        var receipt = new ReplayPageResultPayload(page.conversationId(), page.afterSeq(),
+                page.watermark(), page.nextAfterSeq(), page.messages().size(), page.hasMore());
+        if (!session.tryEnqueue(Frame.create(FrameType.REPLAY_PAGE_RESULT, correlationId, receipt.encode()),
+                true, metrics)) session.close();
     }
 
     // A negotiated replay extension is part of the same frame as the send.
