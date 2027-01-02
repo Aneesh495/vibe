@@ -1,9 +1,13 @@
 package com.vibe.domain.search;
 
+import com.vibe.domain.command.AddMemberCommand;
 import com.vibe.domain.command.CreateConversationCommand;
+import com.vibe.domain.command.RemoveMemberCommand;
 import com.vibe.domain.command.RegisterUserCommand;
 import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
+import com.vibe.domain.entity.HistoryVisibility;
+import com.vibe.domain.entity.MemberRole;
 import com.vibe.domain.state.DomainStateMachine;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -100,5 +104,56 @@ class ConversationSearchIndexTest {
         SearchResult result = restored.searchIndex().search(SearchQuery.of("bob", "optimization"), restored);
         assertThat(result.matches()).hasSize(1);
         assertThat(result.matches().get(0).contentSnippet()).contains("optimization");
+    }
+
+    private UUID restrictedConversation() {
+        UUID conv = UUID.randomUUID();
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(), 1005L,
+                "alice", "device1", "restricted-create", conv, ConversationType.GROUP,
+                "Restricted", List.of("alice", "bob"))).isSuccess()).isTrue();
+        stateMachine.getConversation(conv).setHistoryVisibility(HistoryVisibility.FROM_JOIN);
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 1010L,
+                "alice", "device1", "old-history", UUID.randomUUID(), conv,
+                "privateoldhistory", null)).assignedSeq()).isEqualTo(1);
+        assertThat(stateMachine.apply(new AddMemberCommand(UUID.randomUUID(), 1020L,
+                "alice", "device1", "charlie-join", conv, "charlie", MemberRole.MEMBER))
+                .assignedSeq()).isEqualTo(2);
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 1000L,
+                "alice", "device1", "new-history", UUID.randomUUID(), conv,
+                "visibleafterjoin", null)).assignedSeq()).isEqualTo(3);
+        return conv;
+    }
+
+    @Test
+    void restrictedSearchUsesCommittedJoinSequenceRatherThanClientTime() {
+        UUID conv = restrictedConversation();
+        assertThat(searchIndex.search(SearchQuery.of("charlie", "privateoldhistory"),
+                stateMachine).matches()).isEmpty();
+        assertThat(searchIndex.search(SearchQuery.of("charlie", "visibleafterjoin"),
+                stateMachine).matches()).hasSize(1);
+        assertThat(searchIndex.search(SearchQuery.of("bob", "privateoldhistory"),
+                stateMachine).matches()).hasSize(1);
+        assertThat(stateMachine.getConversation(conv).getMember("charlie").joinedSeq()).isEqualTo(2);
+        assertThat(stateMachine.apply(new RemoveMemberCommand(UUID.randomUUID(), 1030L,
+                "charlie", "device3", "charlie-leave", conv, "charlie")).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new AddMemberCommand(UUID.randomUUID(), 1040L,
+                "alice", "device1", "charlie-rejoin", conv, "charlie", MemberRole.MEMBER))
+                .assignedSeq()).isEqualTo(5);
+        assertThat(searchIndex.search(SearchQuery.of("charlie", "visibleafterjoin"),
+                stateMachine).matches()).isEmpty();
+    }
+
+    @Test
+    void restrictedSearchPreservesPolicyAndJoinBoundaryAfterRestore() throws Exception {
+        UUID conv = restrictedConversation();
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(
+                com.vibe.domain.state.SnapshotCodec.serialize(stateMachine)));
+        assertThat(restored.getConversation(conv).historyVisibility()).isEqualTo(HistoryVisibility.FROM_JOIN);
+        assertThat(restored.getConversation(conv).getMember("charlie").joinedSeq()).isEqualTo(2);
+        assertThat(restored.searchIndex().search(SearchQuery.of("charlie", "privateoldhistory"),
+                restored).matches()).isEmpty();
+        assertThat(restored.searchIndex().search(SearchQuery.of("charlie", "visibleafterjoin"),
+                restored).matches()).hasSize(1);
     }
 }
