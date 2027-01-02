@@ -22,12 +22,13 @@ let initialHandshake:{frame:Frame;resolve:(reply:Frame)=>void}|undefined;
 let initialLoginCalls=0,initialRegisterCalls=0,initialClosed=0;
 const initialEndpoints:string[]=[];
 const selectedRefreshes:string[]=[];
+const selectedReceiptIds=new Map<string,bigint>();
 function fixtureAck(frame:Frame):Frame {
   if(new URLSearchParams(location.search).get('refresh')!=='supported')
     return Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,new Uint8Array());
   const bytes=new Uint8Array(42);
   const view=new DataView(bytes.buffer);
-  view.setUint32(0,1,false); view.setUint16(20,16,false); view.setUint32(38,0x100,false);
+  view.setUint32(0,1,false); view.setUint16(20,16,false); view.setUint32(38,0x300,false);
   return Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,bytes);
 }
 VibeClient.prototype.connect = function () {
@@ -62,7 +63,11 @@ VibeClient.prototype.login = async function () {
     transport: { isOpen: () => transportOpen, send(frame:Frame) {
       if(frame.header.type===FrameType.SUBSCRIBE && frame.payload.byteLength===46){
         const view=new DataView(frame.payload.buffer,frame.payload.byteOffset,frame.payload.byteLength);
-        if(view.getUint16(28,false)===0x8001)selectedRefreshes.push(BufferUtil.readUUID(view,30).value);
+        if(view.getUint16(28,false)===0x8001){
+          const parent=BufferUtil.readUUID(view,30).value;
+          selectedRefreshes.push(parent);
+          selectedReceiptIds.set(parent,frame.header.correlationId);
+        }
       }
       return true;
     } },
@@ -89,6 +94,7 @@ VibeClient.prototype.login = async function () {
 let seq = 0n;
 Object.assign(window, {
   fixtureSelectedRefreshes(){return [...selectedRefreshes];},
+  fixtureSelectedTimeout(ms:number){if(!signedIn)throw new Error('No client');signedIn.config.ackTimeoutMs=ms;},
   fixtureInitialEndpoints(){return [...initialEndpoints];},
   fixtureInitialCounts(){return {login:initialLoginCalls,register:initialRegisterCalls,closed:initialClosed};},
   fixtureInitialPending(){return !!initialHandshake;},
@@ -177,7 +183,7 @@ Object.assign(window, {
     (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
       Frame.create(FrameType.CONVERSATION_EVENT,0n,new Uint8Array(outer.buffer)));
   },
-  fixtureReceiveReactionSnapshot(conversationId:string,messageId:string,actors:string[],version:number,unavailable=false) {
+  fixtureReceiveReactionSnapshot(conversationId:string,messageId:string,actors:string[],version:number,unavailable=false,selected=false) {
     if (!signedIn) throw new Error('Fixture has not authenticated');
     const emoji='👍';
     const body=new Uint8Array(19+actors.reduce((n,u)=>n+BufferUtil.stringByteLength(emoji)+BufferUtil.stringByteLength(u),0));
@@ -192,7 +198,7 @@ Object.assign(window, {
     at=BufferUtil.writeString(outer,at,'');outer.setBigInt64(at,1234n,false);
     BufferUtil.writeBytes(outer,at+8,body);
     (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
-      Frame.create(FrameType.CONVERSATION_EVENT,0n,new Uint8Array(outer.buffer)));
+      Frame.create(FrameType.CONVERSATION_EVENT,selected?(selectedReceiptIds.get(messageId)??0n):0n,new Uint8Array(outer.buffer)));
   },
   fixtureFinishSend() {
     if (!held) throw new Error('No pending transport response');

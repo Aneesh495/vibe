@@ -283,6 +283,7 @@ class AuthorizationMatrixAcceptanceTest {
         handler.handleFrame(conn, Frame.create(FrameType.SUBSCRIBE,302L,allowed.encode()));
         var response = conn.poll(2,TimeUnit.SECONDS);
         assertThat(response).isNotNull();
+        assertThat(response.correlationId()).isZero();
         var event = ConversationEventPayload.decode(response.payload());
         assertThat(event.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_SNAPSHOT);
         assertThat(event.conversationId()).isEqualTo(publicConv);
@@ -299,12 +300,12 @@ class AuthorizationMatrixAcceptanceTest {
         // A snapshot-only request names one selected older parent; it
         // must not replay even the existing public message at seq 1.
         handler.handleFrame(conn, Frame.create(FrameType.HANDSHAKE,304L,
-                new HandshakePayload(1,"test","dev",0x100).encode()));
+                new HandshakePayload(1,"test","dev",0x300).encode()));
         var ack = conn.poll(2,TimeUnit.SECONDS);
         assertThat(ack.type()).isEqualTo(FrameType.HANDSHAKE_ACK);
         var rawAck = ack.payload().duplicate();
         assertThat(rawAck.remaining()).isEqualTo(42);
-        assertThat(rawAck.getInt(rawAck.limit()-4)).isEqualTo(0x100);
+        assertThat(rawAck.getInt(rawAck.limit()-4)).isEqualTo(0x300);
         var snapshotDenied=new SubscribePayload(privateConv,0,0,List.of(privateParent),true);
         handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,305L,snapshotDenied.encode()));
         var denial=conn.poll(2,TimeUnit.SECONDS);
@@ -320,10 +321,22 @@ class AuthorizationMatrixAcceptanceTest {
         handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,306L,targeted));
         var snapshot = conn.poll(2,TimeUnit.SECONDS);
         assertThat(snapshot.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+        assertThat(snapshot.correlationId()).isEqualTo(306L);
         var only = ConversationEventPayload.decode(snapshot.payload());
         assertThat(only.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_SNAPSHOT);
         assertThat(PayloadCodecUtil.readUUID(ByteBuffer.wrap(only.payload()))).isEqualTo(publicParent);
         assertThat(session.getCursor(publicConv)).isEqualTo(17);
         assertThat(conn.poll(100,TimeUnit.MILLISECONDS)).isNull();
+
+        // A foreign parent alone and a nonexistent parent are indistinguishable.
+        for (UUID missing : List.of(privateParent,UUID.randomUUID())) {
+            var request=new SubscribePayload(publicConv,0,0,List.of(missing),true);
+            handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,307L,request.encode()));
+            var absent=conn.poll(2,TimeUnit.SECONDS);
+            assertThat(absent.type()).isEqualTo(FrameType.ERROR);
+            assertThat(absent.correlationId()).isEqualTo(307L);
+            assertThat(ErrorPayload.decode(absent.payload()).errorCode()).isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND.code());
+            assertThat(session.getCursor(publicConv)).isEqualTo(17);
+        }
     }
 }

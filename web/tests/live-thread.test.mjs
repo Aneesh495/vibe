@@ -640,10 +640,24 @@ test('explicit selected reaction refresh preserves stale counts until authoritat
     assert.equal(await refresh.isDisabled(),false);
     await refresh.click();
     assert.deepEqual(await page.evaluate(()=>window.fixtureSelectedRefreshes()),[id]);
+    assert.equal(await refresh.isDisabled(),true);
+    assert.equal(await refresh.getAttribute('aria-busy'),'true');
     assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),1);
     assert.equal(await stale.count(),1);
-    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,[],31),[room,id]);
+    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,[],31,false,true),[room,id]);
     await stale.waitFor({state:'detached'});
+    await page.waitForFunction(()=>!document.querySelector('[aria-label="Refresh reactions"]').disabled);
+    assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
+    // An unchanged receipt resolves without an actor mutation or delivery ACK.
+    await refresh.click();
+    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,[],31,false,true),[room,id]);
+    await page.waitForFunction(()=>!document.querySelector('[aria-label="Refresh reactions"]').disabled);
+    await page.evaluate(()=>window.fixtureSelectedTimeout(200));
+    await refresh.click();
+    await page.getByText('Reaction refresh was not confirmed. Check the connection and try again.',{exact:true}).waitFor();
+    assert.equal(await refresh.isDisabled(),false);
+    // Timed-out correlation cannot overwrite the existing state.
+    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,['friend'],32,false,true),[room,id]);
     assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
     await page.evaluate(()=>window.fixtureOffline());
     assert.equal(await refresh.isDisabled(),true);

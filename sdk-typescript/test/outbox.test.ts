@@ -1193,11 +1193,11 @@ test('reaction object keys are isolated and conflicting equal versions cannot ch
   assert.deepEqual(storage.getMessages(conversation)[0].reactions?.['__proto__'], ['alice']);
 });
 
-function reactionSnapshotFrame(seq: bigint, actors: [string,string][], malformed = false, unavailable = false) {
+function reactionSnapshotFrame(seq: bigint, actors: [string,string][], malformed = false, unavailable = false, cid=0n, parent=reactionMessage) {
   const payload = new Uint8Array(19 + actors.reduce((n,[emoji,user]) =>
     n + BufferUtil.stringByteLength(emoji) + BufferUtil.stringByteLength(user), 0) + (malformed ? 1 : 0));
   const body = new DataView(payload.buffer);
-  let at = BufferUtil.writeUUID(body, 0, reactionMessage);
+  let at = BufferUtil.writeUUID(body, 0, parent);
   body.setUint8(at++, unavailable ? 1 : 0);
   body.setUint16(at, actors.length, false); at += 2;
   for (const [emoji,user] of actors) {
@@ -1212,7 +1212,7 @@ function reactionSnapshotFrame(seq: bigint, actors: [string,string][], malformed
   at = BufferUtil.writeString(outer, at, '');
   outer.setBigInt64(at, 1234n, false);
   BufferUtil.writeBytes(outer, at + 8, payload);
-  return Frame.create(FrameType.CONVERSATION_EVENT, 0n, new Uint8Array(outer.buffer));
+  return Frame.create(FrameType.CONVERSATION_EVENT, cid, new Uint8Array(outer.buffer));
 }
 
 test('resubscribe explicitly requests reaction state for cached parent before cursor', async () => {
@@ -1301,6 +1301,15 @@ test('selected older parent refresh requires a negotiated capability and never r
     return Frame.create(FrameType.HANDSHAKE_ACK,f.header.correlationId,bytes);
   });
   handshake.call(h.sdk); await tick();
+  assert.equal(h.sdk.canRefreshReactions,false);
+  assert.throws(()=>h.sdk.refreshReactions(conversation,reactionMessage));
+  h.setReply(async f=>{
+    const bytes=new Uint8Array(42);
+    const view=new DataView(bytes.buffer);
+    view.setUint16(20,16,false); view.setUint32(38,0x300,false);
+    return Frame.create(FrameType.HANDSHAKE_ACK,f.header.correlationId,bytes);
+  });
+  handshake.call(h.sdk); await tick();
   assert.equal(h.sdk.canRefreshReactions,true);
   for(let i=0;i<105;i++)h.sdk.storage.saveMessage({
     messageId:'22222222-2222-4222-8222-'+i.toString(16).padStart(12,'0'),conversationId:conversation,
@@ -1310,7 +1319,7 @@ test('selected older parent refresh requires a negotiated capability and never r
   const ordinary=new DataView(sent.at(-1)!.payload.buffer);
   assert.equal(ordinary.getUint16(28,false),100);
   assert.notEqual(BufferUtil.readUUID(ordinary,30).value,reactionMessage);
-  h.sdk.refreshReactions(conversation,reactionMessage);
+  const pending=h.sdk.refreshReactions(conversation,reactionMessage);
   const selected=sent.at(-1)!;
   const view=new DataView(selected.payload.buffer,selected.payload.byteOffset,selected.payload.byteLength);
   assert.equal(selected.header.type,FrameType.SUBSCRIBE);
@@ -1319,6 +1328,39 @@ test('selected older parent refresh requires a negotiated capability and never r
   assert.equal(view.getUint32(24,false),0);
   assert.equal(view.getUint16(28,false),0x8001);
   assert.equal(BufferUtil.readUUID(view,30).value,reactionMessage);
+  assert.throws(()=>h.sdk.refreshReactions(conversation,reactionMessage),/pending/);
+  const receive=(h.sdk as unknown as {handleIncomingFrame(f:Frame):void}).handleIncomingFrame;
+  receive.call(h.sdk,reactionSnapshotFrame(150n,[[reactionEmoji,'bob']],false,false,selected.header.correlationId));
+  assert.equal(await pending,'complete');
+  const same=h.sdk.refreshReactions(conversation,reactionMessage);
+  receive.call(h.sdk,reactionSnapshotFrame(150n,[[reactionEmoji,'bob']],false,false,sent.at(-1)!.header.correlationId));
+  assert.equal(await same,'complete');
+  const wrong=h.sdk.refreshReactions(conversation,reactionMessage);
+  receive.call(h.sdk,reactionSnapshotFrame(151n,[],false,false,sent.at(-1)!.header.correlationId,
+    'ffffffff-ffff-4fff-8fff-ffffffffffff'));
+  await assert.rejects(wrong,/parent mismatch/);
+  const stale=h.sdk.refreshReactions(conversation,reactionMessage);
+  receive.call(h.sdk,reactionSnapshotFrame(149n,[],false,false,sent.at(-1)!.header.correlationId));
+  await assert.rejects(stale,/Stale/);
+  const unavailable=h.sdk.refreshReactions(conversation,reactionMessage);
+  receive.call(h.sdk,reactionSnapshotFrame(152n,[],false,true,sent.at(-1)!.header.correlationId));
+  assert.equal(await unavailable,'unavailable');
+  assert.deepEqual(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===reactionMessage)?.reactions?.[reactionEmoji],['bob']);
+  const previousId=sent.at(-1)!.header.correlationId;
+  receive.call(h.sdk,reactionSnapshotFrame(153n,[],false,false,previousId));
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===reactionMessage)?.reactionsUnavailable,true);
+  h.sdk.config.ackTimeoutMs=20;
+  const timeout=h.sdk.refreshReactions(conversation,reactionMessage);
+  const timedOutId=sent.at(-1)!.header.correlationId;
+  await assert.rejects(timeout,/timed out/);
+  receive.call(h.sdk,reactionSnapshotFrame(154n,[],false,false,timedOutId));
+  assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===reactionMessage)?.reactionsUnavailable,true);
+  const switching=h.sdk.refreshReactions(conversation,reactionMessage);
+  const switchingId=sent.at(-1)!.header.correlationId;
+  const rejectedScope=assert.rejects(switching,/scope changed/);
+  h.setUser('bob'); await h.sdk.login('bob','synthetic'); await rejectedScope;
+  receive.call(h.sdk,reactionSnapshotFrame(155n,[[reactionEmoji,'alice']],false,false,switchingId));
+  assert.equal(h.sdk.storage.getMessages(conversation).length,0);
   assert.throws(()=>h.sdk.refreshReactions(conversation,'ffffffff-ffff-4fff-8fff-ffffffffffff'));
   h.transport.open=false;
   assert.throws(()=>h.sdk.refreshReactions(conversation,reactionMessage));

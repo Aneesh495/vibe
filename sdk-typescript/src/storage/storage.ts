@@ -466,6 +466,18 @@ export class VibeClientStorage {
     return true;
   }
 
+  // An equal watermark is a valid receipt for already-known availability,
+  // not permission to replace actors or to resurrect stale state.
+  public hasReactionSnapshotAt(conversationId: string, messageId: string,
+      watermark: bigint, complete: boolean): boolean {
+    const parent = this.messages.get(conversationId)?.find(row=>row.messageId===messageId);
+    if (!parent || parent.seqNumber<=0n || watermark<parent.seqNumber) return false;
+    const key = JSON.stringify([conversationId,messageId]);
+    return complete
+      ? !parent.reactionsUnavailable && this.reactionWatermarks.get(key)===watermark
+      : !!parent.reactionsUnavailable && this.unavailableReactionWatermarks.get(key)===watermark;
+  }
+
   public getMessages(conversationId: string): StoredMessage[] { return this.messages.get(conversationId) || []; }
 
   public enqueueOutbox(item: OutboxItem): boolean {

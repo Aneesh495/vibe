@@ -230,6 +230,30 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
   };
 
+
+  const handleRefreshReactions = async (messageId: string) => {
+    const draft=scope.current.draft;
+    const conversationId=scope.current.conversationId;
+    if (!draft || !conversationId || !client.canRefreshReactions) return;
+    const key=JSON.stringify([messageId]);
+    if (draft.reactionPending.has(key)) return;
+    draft.reactionPending.add(key);
+    draft.reactionError=null;
+    renderDraft(draft);
+    try {
+      const status=await client.refreshReactions(conversationId,messageId);
+      if (status==='unavailable') draft.reactionError='Current reaction state is unavailable. Showing last-known reactions.';
+    } catch {
+      draft.reactionError='Reaction refresh was not confirmed. Check the connection and try again.';
+    } finally {
+      draft.reactionPending.delete(key);
+      if (scope.current.draft===draft) {
+        renderDraft(draft);
+        loadMessages();
+      }
+    }
+  };
+
   const handleFileDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
@@ -413,17 +437,15 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 </button>
 
                 <button
-                  disabled={!reactionOnline || !canReply(msg) || !client.canRefreshReactions}
-                  onClick={() => {
-                    if (!conversation) return;
-                    try { client.refreshReactions(conversation.conversationId, msg.messageId); }
-                    catch { setReactionError('Reaction refresh was not sent. Check the connection and try again.'); }
-                  }}
+                  disabled={!reactionOnline || !canReply(msg) || !client.canRefreshReactions ||
+                    reactionPending.has(JSON.stringify([msg.messageId]))}
+                  aria-busy={reactionPending.has(JSON.stringify([msg.messageId]))}
+                  onClick={() => void handleRefreshReactions(msg.messageId)}
                   title={client.canRefreshReactions ? 'Request current reactions' : 'Reaction refresh requires a supported live connection'}
                   aria-label="Refresh reactions"
                   style={{background:'transparent',border:'none',color:'var(--text-muted)',fontSize:11,padding:'0 4px'}}
                 >
-                  ↻
+                  {reactionPending.has(JSON.stringify([msg.messageId])) ? '…' : '↻'}
                 </button>
 
                 {/* Quick emoji reaction buttons */}

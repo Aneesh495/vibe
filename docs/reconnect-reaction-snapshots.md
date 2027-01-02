@@ -10,3 +10,7 @@ A snapshot is bounded to 256 actor entries and 64 KiB; oversize parents yield an
 
 
 A selected older committed message can request an authoritative reaction state independently of reconnect replay. The client gates the new wire mode on the current socket's granted capability, validates a cached parent and sends one explicit snapshot-only request. The browser refresh button does not clear stale state or change local actors until a complete current snapshot arrives; old server and offline cases leave it disabled. No history replay, delivery acknowledgement or offline reaction queue is introduced.
+
+### Correlated selected refresh receipts
+
+Capability 0x200 adds a correlated receipt to selected snapshot requests, alongside 0x100. The SDK requires both grants, tracks at most 32 pending requests with one per parent, and checks account generation, parent, conversation, snapshot shape and watermark before reporting completion. Equal already-observed watermarks can confirm availability without replacing actors; stale or mismatched receipts cannot change state. Unavailable preserves last-known actors, late or timed-out replies are ignored, and disconnect/account switch rejects pending receipts. Older server grants cannot silently enable this receipt UI. Unsolicited reconnect snapshots still use correlation zero, and no snapshot moves the delivery cursor.

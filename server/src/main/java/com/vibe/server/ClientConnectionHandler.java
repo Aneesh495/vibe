@@ -117,7 +117,8 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
                 ProtocolConstants.MAX_PAYLOAD_LENGTH,
                 System.currentTimeMillis(),
                 sessionSalt,
-                payload.capabilities() & HandshakeAckPayload.CAP_SELECTED_REACTION_SNAPSHOT
+                payload.capabilities() & (HandshakeAckPayload.CAP_SELECTED_REACTION_SNAPSHOT |
+                         HandshakeAckPayload.CAP_SELECTED_REACTION_RECEIPT)
         );
 
         conn.send(Frame.create(FrameType.HANDSHAKE_ACK, frame.correlationId(), ack.encode()));
@@ -249,7 +250,11 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
         UserSession session = deliveryEngine.sessionRegistry().getSessionByConnectionId(conn.connectionId());
         if (session == null) return;
         if (payload.snapshotOnly()) {
-            deliveryEngine.replayReactionSnapshots(payload.conversationId(), session, payload.reactionParents());
+            int visible = deliveryEngine.replayReactionSnapshots(payload.conversationId(), session,
+                    payload.reactionParents(), frame.correlationId());
+            if (visible == 0) {
+                sendError(conn, frame.correlationId(), ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "No visible reaction parent");
+            }
         } else if (payload.limit() > 0) {
             deliveryEngine.replayConversation(payload.conversationId(), payload.lastKnownSeq() + 1, payload.limit(), session, payload.reactionParents());
         }

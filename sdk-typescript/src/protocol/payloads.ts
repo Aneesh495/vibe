@@ -86,6 +86,7 @@ export function encodeHandshake(h: HandshakePayload): Uint8Array {
 
 // Optional suffix on an ACK, only emitted for a requested capability.
 export const CAP_SELECTED_REACTION_SNAPSHOT = 0x100;
+export const CAP_SELECTED_REACTION_RECEIPT = 0x200;
 export function handshakeGrantedCapabilities(bytes: Uint8Array): number {
   if (bytes.byteLength < 22) return 0;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
