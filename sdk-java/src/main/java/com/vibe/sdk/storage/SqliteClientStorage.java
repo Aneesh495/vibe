@@ -85,6 +85,8 @@ public final class SqliteClientStorage implements AutoCloseable {
                     attachment_id TEXT,
                     attachment_name TEXT,
                     attachment_size INTEGER,
+                    reply_to_message_id TEXT,
+                    reply_identity_known INTEGER NOT NULL DEFAULT 0 CHECK(reply_identity_known IN (0,1)),
                     FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE
                 );
             """);
@@ -140,7 +142,26 @@ public final class SqliteClientStorage implements AutoCloseable {
                 );
             """);
         }
+        ensureReplyIdentityColumns();
         initOutboxOrder();
+    }
+
+    // Pre-upgrade rows are explicitly unknown, not fabricated as no-reply.
+    private void ensureReplyIdentityColumns() throws SQLException {
+        transaction(() -> {
+            boolean hasId=false, hasKnown=false;
+            try (Statement stmt=connection.createStatement(); ResultSet rows=stmt.executeQuery("PRAGMA table_info(messages)")) {
+                while (rows.next()) {
+                    String name=rows.getString("name");
+                    hasId |= name.equals("reply_to_message_id");
+                    hasKnown |= name.equals("reply_identity_known");
+                }
+            }
+            try (Statement stmt=connection.createStatement()) {
+                if (!hasId) stmt.execute("ALTER TABLE messages ADD COLUMN reply_to_message_id TEXT");
+                if (!hasKnown) stmt.execute("ALTER TABLE messages ADD COLUMN reply_identity_known INTEGER NOT NULL DEFAULT 0 CHECK(reply_identity_known IN (0,1))");
+            }
+        });
     }
 
     // Preserve the previous timestamp/rowid order for legacy records. New
@@ -253,11 +274,17 @@ public final class SqliteClientStorage implements AutoCloseable {
         String sql = """
             INSERT INTO messages (
                 message_id, conversation_id, sender_id, seq_number, content,
-                timestamp, status, attachment_id, attachment_name, attachment_size
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                timestamp, status, attachment_id, attachment_name, attachment_size,
+                reply_to_message_id, reply_identity_known
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(message_id) DO UPDATE SET
                 seq_number = MAX(messages.seq_number, excluded.seq_number),
-                status = excluded.status;
+                status = excluded.status,
+                reply_to_message_id = CASE WHEN excluded.reply_identity_known=1
+                    THEN excluded.reply_to_message_id ELSE messages.reply_to_message_id END,
+                reply_identity_known = MAX(messages.reply_identity_known, excluded.reply_identity_known)
+            WHERE messages.reply_identity_known=0 OR excluded.reply_identity_known=0
+                OR messages.reply_to_message_id IS excluded.reply_to_message_id;
         """;
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, msg.messageId().toString());
@@ -270,7 +297,9 @@ public final class SqliteClientStorage implements AutoCloseable {
             ps.setString(8, msg.attachmentId() != null ? msg.attachmentId().toString() : null);
             ps.setString(9, msg.attachmentName());
             ps.setLong(10, msg.attachmentSize());
-            ps.executeUpdate();
+            ps.setString(11,msg.replyToMessageId()==null?null:msg.replyToMessageId().toString());
+            ps.setInt(12,msg.replyIdentityKnown()?1:0);
+            if (ps.executeUpdate()!=1) throw new SQLException("Conflicting authoritative reply identity");
         }
     }
 
@@ -296,7 +325,9 @@ public final class SqliteClientStorage implements AutoCloseable {
                         !Objects.equals(prior.attachmentId(), incoming.attachmentId()) ||
                         !Objects.equals(prior.attachmentName(), incoming.attachmentName()) ||
                         prior.attachmentSize() != incoming.attachmentSize() ||
-                        (prior.seqNumber() != 0 && prior.seqNumber() != incoming.seqNumber())) {
+                        (prior.seqNumber() != 0 && prior.seqNumber() != incoming.seqNumber()) ||
+                        (prior.replyIdentityKnown() && incoming.replyIdentityKnown() &&
+                         !Objects.equals(prior.replyToMessageId(),incoming.replyToMessageId()))) {
                     throw new SQLException("Incoming message conflicts with cached identity");
                 }
             }
@@ -312,7 +343,8 @@ public final class SqliteClientStorage implements AutoCloseable {
             // saveMessage preserves the tentative row's original timestamp
             // and immutable payload. The delivery state may only advance.
             if (existing.isEmpty() || existing.get().status() != MessageDeliveryStatus.READ ||
-                    existing.get().seqNumber() == 0) {
+                    existing.get().seqNumber() == 0 ||
+                    (!existing.get().replyIdentityKnown() && incoming.replyIdentityKnown())) {
                 saveMessage(incoming);
                 if (existing.isPresent() && existing.get().status() == MessageDeliveryStatus.READ) {
                     updateMessageStatus(incoming.messageId(), MessageDeliveryStatus.READ);
@@ -402,7 +434,8 @@ public final class SqliteClientStorage implements AutoCloseable {
         return new StoredMessage(original.messageId(),original.conversationId(),original.senderId(),
                 original.seqNumber(),deleted?"[Message deleted]":rs.getString("rendered_content"),
                 original.timestamp(),original.status(),deleted?null:original.attachmentId(),
-                deleted?null:original.attachmentName(),deleted?0L:original.attachmentSize());
+                deleted?null:original.attachmentName(),deleted?0L:original.attachmentSize(),
+                original.replyToMessageId(),original.replyIdentityKnown());
     }
 
     /** The current presentation; historical sequence remains the original send sequence. */
@@ -505,7 +538,8 @@ public final class SqliteClientStorage implements AutoCloseable {
                 && Objects.equals(msg.content(), send.content())
                 && Objects.equals(msg.attachmentId(), send.attachment() == null ? null : send.attachment().attachmentId())
                 && Objects.equals(msg.attachmentName(), send.attachment() == null ? null : send.attachment().fileName())
-                && msg.attachmentSize() == (send.attachment() == null ? 0 : send.attachment().sizeBytes());
+                && msg.attachmentSize() == (send.attachment() == null ? 0 : send.attachment().sizeBytes())
+                && (!msg.replyIdentityKnown() || Objects.equals(msg.replyToMessageId(),send.replyToMessageId()));
     }
 
     private static boolean sameCommand(OutboxItem a, OutboxItem b) {
@@ -560,7 +594,7 @@ public final class SqliteClientStorage implements AutoCloseable {
             if (existingMessage.isPresent()) {
                 throw new SQLException("Message identity already exists");
             }
-            saveMessage(msg);
+            saveMessage(msg.withReplyIdentity(send.replyToMessageId()));
             enqueueOutbox(item);
         });
     }
@@ -817,6 +851,7 @@ public final class SqliteClientStorage implements AutoCloseable {
     private StoredMessage mapMessage(ResultSet rs) throws SQLException {
         String attIdStr = rs.getString("attachment_id");
         UUID attId = attIdStr != null ? UUID.fromString(attIdStr) : null;
+        String replyId = rs.getString("reply_to_message_id");
         return new StoredMessage(
                 UUID.fromString(rs.getString("message_id")),
                 UUID.fromString(rs.getString("conversation_id")),
@@ -827,7 +862,8 @@ public final class SqliteClientStorage implements AutoCloseable {
                 MessageDeliveryStatus.valueOf(rs.getString("status")),
                 attId,
                 rs.getString("attachment_name"),
-                rs.getLong("attachment_size")
+                rs.getLong("attachment_size"),
+                replyId==null?null:UUID.fromString(replyId),rs.getInt("reply_identity_known")==1
         );
     }
 }

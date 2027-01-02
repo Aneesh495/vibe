@@ -1110,4 +1110,57 @@ class VibeClientIntegrationTest {
             }
         }
     }
+
+    @Test
+    void replyIdentitySurvivesNativeDeliveryAndSqliteReopen(@TempDir Path clientDir) throws Exception {
+        var cfg=VibeClientConfig.builder().host("127.0.0.1").port(tcpPort).tlsEnabled(false)
+                .deviceId("fixture-reply-identity").storageDir(clientDir).build();
+        try (var client=new VibeClient(cfg)) {
+            var events=new LinkedBlockingQueue<ConversationEventPayload>();
+            client.addListener(new VibeClientListener() {
+                @Override public void onMessageReceived(ConversationEventPayload event) {
+                    if (event.eventType()==ConversationEventPayload.EVENT_MESSAGE_SENT) events.offer(event);
+                }
+            });
+            client.start().get(5,TimeUnit.SECONDS);
+            var auth=client.register("replyidentity","fixture-pass","Reply","Fixture","").get(5,TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(client.createConversation(ConversationType.GROUP,"Reply identity",List.of(auth.userId()))
+                    .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+            UUID conv=client.storage().getAllConversations().getFirst().conversationId();
+            assertThat(client.sendMessage(conv,"parent",null).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+            var first=events.poll(5,TimeUnit.SECONDS);
+            assertThat(first).isNotNull();
+            var parent=MessageSentEvent.decode(first.eventId(),conv,first.seqNumber(),first.senderUserId(),
+                    first.timestamp(),ByteBuffer.wrap(first.payload()));
+            assertThat(client.sendMessage(conv,"reply",null,parent.messageId()).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+            var second=events.poll(5,TimeUnit.SECONDS);
+            assertThat(second).isNotNull();
+            var reply=MessageSentEvent.decode(second.eventId(),conv,second.seqNumber(),second.senderUserId(),
+                    second.timestamp(),ByteBuffer.wrap(second.payload()));
+            assertThat(reply.replyToMessageId()).isEqualTo(parent.messageId());
+            try (var db=DriverManager.getConnection("jdbc:sqlite:"+client.storage().databasePath().toAbsolutePath());
+                 var statement=db.createStatement();
+                 var columns=statement.executeQuery("PRAGMA table_info(messages)")) {
+                var names=new java.util.HashSet<String>();
+                while (columns.next()) names.add(columns.getString("name"));
+                assertThat(names).as("native reply identity survives the local durable cache")
+                        .contains("reply_to_message_id","reply_identity_known");
+                try (var query=db.prepareStatement("SELECT reply_to_message_id,reply_identity_known FROM messages WHERE message_id=?")) {
+                    query.setString(1,reply.messageId().toString());
+                    try (var row=query.executeQuery()) {
+                        assertThat(row.next()).isTrue();
+                        assertThat(row.getString(1)).isEqualTo(parent.messageId().toString());
+                        assertThat(row.getInt(2)).isEqualTo(1);
+                    }
+                    query.setString(1,parent.messageId().toString());
+                    try (var row=query.executeQuery()) {
+                        assertThat(row.next()).isTrue();
+                        assertThat(row.getString(1)).isNull();
+                        assertThat(row.getInt(2)).isEqualTo(1);
+                    }
+                }
+            }
+        }
+    }
 }
