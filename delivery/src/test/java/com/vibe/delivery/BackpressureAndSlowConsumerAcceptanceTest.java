@@ -12,6 +12,9 @@ import com.vibe.protocol.FrameType;
 import com.vibe.protocol.payload.ConversationEventPayload;
 import com.vibe.protocol.payload.ErrorPayload;
 import com.vibe.transport.nio.TransportConnection;
+import com.vibe.transport.nio.NioServerTransport;
+import com.vibe.transport.nio.NioClientTransport;
+import com.vibe.transport.nio.NioConnection;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -24,6 +27,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -122,6 +126,42 @@ class BackpressureAndSlowConsumerAcceptanceTest {
 
         int size() {
             return queue.size();
+        }
+    }
+
+    @Test
+    void testHealthyTcpSessionSurvivesMoreThanLifetimeQueueLimit() throws Exception {
+        AtomicReference<UserSession> live = new AtomicReference<>();
+        BlockingQueue<Frame> received = new LinkedBlockingQueue<>();
+        NioServerTransport server = new NioServerTransport("127.0.0.1", 0, 1,
+                (conn, request) -> {
+                    UserSession session = live.updateAndGet(previous ->
+                            previous == null ? new UserSession("healthy", "dev", conn) : previous);
+                    session.tryEnqueue(Frame.create(FrameType.CONVERSATION_EVENT,
+                            request.correlationId(), request.payload()), true, engine.metrics());
+                }, null, null, ForkJoinPool.commonPool());
+        NioClientTransport client = new NioClientTransport(null, ForkJoinPool.commonPool());
+        try {
+            server.start();
+            client.start();
+            NioConnection conn = client.connect("127.0.0.1", server.boundPort(),
+                    (c, frame) -> received.offer(frame), null).get(5, TimeUnit.SECONDS);
+            int total = DeliveryConstants.MAX_PENDING_DELIVERIES_PER_SESSION + 32;
+            for (int i = 0; i < total; i++) {
+                assertThat(conn.send(Frame.create(FrameType.COMMAND, i + 1L,
+                        ByteBuffer.wrap(new byte[]{(byte)i})))).isTrue();
+                Frame echoed = received.poll(3, TimeUnit.SECONDS);
+                assertThat(echoed).as("delivery %s after previous frame drained", i + 1).isNotNull();
+                assertThat(echoed.type()).as("delivery %s", i + 1).isEqualTo(FrameType.CONVERSATION_EVENT);
+                assertThat(echoed.correlationId()).isEqualTo(i + 1L);
+                assertThat(echoed.payload().get()).isEqualTo((byte)i);
+            }
+            assertThat(live.get().isConnected()).isTrue();
+            assertThat(live.get().pendingFrames()).isLessThanOrEqualTo(1);
+            assertThat(engine.metrics().slowConsumersDisconnected()).isZero();
+        } finally {
+            client.stop();
+            server.stop();
         }
     }
 
