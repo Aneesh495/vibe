@@ -72,3 +72,36 @@ The authorization decision is made at the domain read; this does not assert that
 ### Reply identity during recovery and replay
 
 The durable message snapshot contains the original message UUID and optional reply-to message UUID. Restoring a snapshot copies both, including a null reply for an ordinary or legacy message. WAL recovery preserves later reply commands through the same state-machine path. When delivery reconstructs a committed message for cursor-based resumption, the wire event carries that same reply UUID rather than synthesizing a new or absent parent link. The resumed event identity is separate from the durable message identity. The native local-durability test writes a parent and reply before a snapshot and another reply after it, restarts against the real WAL, and checks exact UUIDs, order, content, and both reply edges. The delivery test decodes resumed wire payloads and checks their parent link. This guarantee concerns authoritative server recovery and delivery; it does not establish desktop reply-link storage or rendering.
+
+## Local transport reservations and completion
+
+A live session reserves one frame and its full encoded size before
+submitting it to its transport. The synchronized reservation boundary
+checks both 2,048 pending frames and 4 MiB of pending bytes; concurrent
+producers cannot reserve past either limit. The reservation is released
+once after an admitted frame is successfully drained or immediately if
+admission fails. A single atomic release guard handles synchronous
+transport completion without a double decrement. A transient signal
+may be discarded when the budget is exhausted. A durable frame that
+cannot reserve capacity terminates the session so the peer can reconnect
+using its last independently acknowledged cursor.
+
+On raw TCP, the transport retains the encoded frame until all bytes are
+written. On TLS the plaintext can be consumed while ciphertext remains;
+a zero socket write preserves the encrypted suffix and keeps the same
+frame outstanding until it is flushed. Netty WebSocket release follows
+the actual successful write promise; a failed promise closes the
+connection instead of reporting a successful drain. These local
+completion signals do not prove remote receipt, processing, durable
+storage or a cumulative replay acknowledgment. A connection closed with
+abandoned frames cannot report them as successfully drained. Legacy
+adapters without completion awareness conservatively retain reservations
+rather than inventing acknowledgments.
+
+Native coverage includes 2,080 sequential raw TCP deliveries with each
+response received before the next request, crossing the former erroneous
+lifetime threshold; an independent real JSSE record partially written
+to a controlled 17-byte sink and then resumed; and byte-bound/failed
+admission checks. Concurrent reservations, inline callback release, and
+a deferred/failing Netty promise exercise the distinct state boundaries
+without treating the embedded channel as network throughput evidence.
