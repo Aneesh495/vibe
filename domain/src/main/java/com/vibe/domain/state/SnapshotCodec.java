@@ -10,7 +10,6 @@ import com.vibe.domain.idempotency.IdempotencyRecord;
 
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -36,28 +35,9 @@ public final class SnapshotCodec {
     }
 
     public static void writeSnapshot(DomainStateMachine stateMachine, OutputStream out) throws Exception {
-        List<User.UserSnapshot> userSnapshots = new ArrayList<>();
-        stateMachine.allUsers().values().forEach(u -> userSnapshots.add(u.toSnapshot()));
-
-        List<Conversation.ConversationSnapshot> convSnapshots = new ArrayList<>();
-        stateMachine.allConversations().values().forEach(c -> convSnapshots.add(c.toSnapshot()));
-
-        List<Message.MessageSnapshot> messageSnapshots = new ArrayList<>();
-        for (Conversation c : stateMachine.allConversations().values()) {
-            List<Message> msgs = stateMachine.getMessages(c.conversationId(), 1L, 100_000);
-            msgs.forEach(m -> messageSnapshots.add(m.toSnapshot()));
-        }
-
-        DomainSnapshot snapshot = new DomainSnapshot(
-                stateMachine.lastAppliedIndex(),
-                userSnapshots,
-                convSnapshots,
-                messageSnapshots,
-                stateMachine.socialGraph().toSnapshot(),
-                new ArrayList<>(stateMachine.idempotencyTracker().allRecords().values())
-        );
-
-        MAPPER.writeValue(out, snapshot);
+        // Capture one authoritative detached record image, then serialize
+        // outside the domain lock. No duplicate history-page implementation.
+        MAPPER.writeValue(out, stateMachine.createSnapshot());
     }
 
     public static byte[] serialize(DomainStateMachine stateMachine) throws Exception {

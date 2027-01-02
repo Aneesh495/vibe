@@ -734,4 +734,48 @@ class DomainStateMachineTest {
                 conv, "admin", com.vibe.domain.entity.MemberRole.MEMBER)).isSuccess()).isTrue();
         assertThat(group.getMember("admin").joinedSeq()).isEqualTo(originalJoin);
     }
+
+    @Test
+    void snapshotPreservesEverySparseSendPastFormerPageCeiling() throws Exception {
+        final int total=100_001;
+        UUID conv=new UUID(3L,1L), other=new UUID(3L,2L), parent=new UUID(4L,1L);
+        long lastSend=2L*total-1L;
+        var rows=new java.util.ArrayList<com.vibe.domain.entity.Message.MessageSnapshot>(total+1);
+        for (int i=0;i<total;i++) {
+            long seq=2L*i+1L; // sparse due to non-send events
+            UUID id=new UUID(4L,i+1L);
+            boolean last=i==total-1;
+            rows.add(new com.vibe.domain.entity.Message.MessageSnapshot(id,conv,seq,"sender","client-"+i,
+                    last?"edited tail":"m",1L,last?2L:0L,false,null,java.util.Map.of(),
+                    last?parent:null,last?lastSend+1L:0L,last?"sender":null));
+        }
+        rows.add(new com.vibe.domain.entity.Message.MessageSnapshot(new UUID(5L,1L),other,1L,"sender",
+                "other","other",1L,0L,false,null,java.util.Map.of()));
+        var snapshot=new com.vibe.domain.state.SnapshotCodec.DomainSnapshot(17L,List.of(),
+                List.of(new com.vibe.domain.entity.Conversation.ConversationSnapshot(conv,ConversationType.GROUP,
+                                "long",1L,"sender",lastSend+1L,List.of()),
+                        new com.vibe.domain.entity.Conversation.ConversationSnapshot(other,ConversationType.GROUP,
+                                "other",1L,"sender",1L,List.of())),
+                rows,null,List.of());
+        stateMachine.restore(snapshot);
+        assertThat(stateMachine.getMessages(conv,lastSend,1).size()).isEqualTo(1);
+        var inMemory=stateMachine.createSnapshot();
+        var encoded=com.vibe.domain.state.SnapshotCodec.deserialize(
+                com.vibe.domain.state.SnapshotCodec.serialize(stateMachine));
+        // Scalar size assertions avoid printing 100,000 message bodies if
+        // an older implementation truncates either serialization entry point.
+        assertThat(List.of(inMemory.messages().size(),encoded.messages().size()))
+                .as("both snapshot entry points preserve all sends including the tail")
+                .containsExactly(total+1,total+1);
+        var restored=new DomainStateMachine();
+        restored.restore(encoded);
+        var tail=restored.getMessages(conv,lastSend,1);
+        assertThat(tail.size()).isEqualTo(1);
+        assertThat(tail.getFirst().messageId()).isEqualTo(new UUID(4L,total));
+        assertThat(tail.getFirst().content()).isEqualTo("edited tail");
+        assertThat(tail.getFirst().mutationSeq()).isEqualTo(lastSend+1L);
+        assertThat(tail.getFirst().replyToMessageId()).isEqualTo(parent);
+        assertThat(restored.getMessages(other,1L,1).getFirst().content()).isEqualTo("other");
+        assertThat(restored.lastAppliedIndex()).isEqualTo(17L);
+    }
 }
