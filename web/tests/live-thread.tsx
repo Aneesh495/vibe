@@ -28,7 +28,7 @@ let selectedContentRequests=0;
 let selectedContentAcks=0;
 function fixtureAck(frame:Frame):Frame {
   const query=new URLSearchParams(location.search);
-  const capabilities=(query.get('refresh')==='supported'?0x300:0)|(query.get('content')==='supported'?0x400:0);
+  const capabilities=(query.get('refresh')==='supported'?0x300:0)|(query.get('content')==='supported'?0x400:0)|(query.get('replay')==='supported'?0x800:0);
   if(!capabilities)return Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,new Uint8Array());
   const bytes=new Uint8Array(42);
   const view=new DataView(bytes.buffer);
@@ -290,6 +290,34 @@ Object.assign(window, {
     signedIn.storage.saveMessage({...row, seqNumber: rejected?0n:42n,
       status: rejected?MessageDeliveryStatus.FAILED:MessageDeliveryStatus.COMMITTED});
     signedIn.emit('outboxSettled', conversationId);
+  },
+  fixtureReplayContent(conversationId:string, content:string|null, version:number){
+    if(!signedIn)throw new Error('No authenticated client');
+    seq+=1n;
+    const parent='00000000-0000-4000-8000-'+seq.toString(16).padStart(12,'0');
+    const current=content??'[Message deleted]', actor=content===null?'owner':'friend';
+    const snapshot=new ArrayBuffer(66+BufferUtil.stringByteLength('friend')+BufferUtil.stringByteLength(actor)+
+      BufferUtil.stringByteLength(content??''));
+    const sv=new DataView(snapshot);
+    BufferUtil.writeUUID(sv,0,conversationId);BufferUtil.writeUUID(sv,16,parent);
+    sv.setBigInt64(32,seq,false);sv.setBigInt64(40,BigInt(version),false);
+    sv.setBigInt64(48,BigInt(version+1),false);sv.setBigInt64(56,1234n,false);
+    let at=BufferUtil.writeString(sv,64,'friend');at=BufferUtil.writeString(sv,at,actor);
+    sv.setUint8(at++,0);sv.setUint8(at++,content===null?1:0);BufferUtil.writeString(sv,at,content??'');
+    const payload=new Uint8Array(16+BufferUtil.stringByteLength('replay-'+parent)+BufferUtil.stringByteLength(current)+2+snapshot.byteLength);
+    const pv=new DataView(payload.buffer);
+    at=BufferUtil.writeUUID(pv,0,parent);at=BufferUtil.writeString(pv,at,'replay-'+parent);
+    at=BufferUtil.writeString(pv,at,current);pv.setUint8(at++,0);pv.setUint8(at++,0);
+    payload.set(new Uint8Array(snapshot),at);
+    const outer=new Uint8Array(16+8+16+2+BufferUtil.stringByteLength('friend')+8+BufferUtil.bytesLength(payload));
+    const ov=new DataView(outer.buffer);
+    at=BufferUtil.writeUUID(ov,0,conversationId);ov.setBigInt64(at,seq,false);at+=8;
+    at=BufferUtil.writeUUID(ov,at,parent);ov.setUint16(at,EventType.MESSAGE_SENT,false);at+=2;
+    at=BufferUtil.writeString(ov,at,'friend');ov.setBigInt64(at,1234n,false);
+    BufferUtil.writeBytes(ov,at+8,payload);
+    (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
+      Frame.create(FrameType.CONVERSATION_EVENT,0n,outer));
+    return parent;
   },
   fixtureReceive(conversationId: string, content: string, replyToMessageId?:string) {
     if (!signedIn) throw new Error('Fixture has not authenticated');

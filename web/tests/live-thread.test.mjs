@@ -727,3 +727,24 @@ test('reconnected selected content updates the actual thread and staged reply wi
     assert.equal(await page.evaluate(()=>window.fixtureContentAcks()),0);
   }finally{await browser?.close();await server.close();}
 });
+
+
+test('fresh negotiated replay renders edits and tombstones before the send ACK',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();const {port}=server.httpServer.address();
+    browser=await chromium.launch();const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html?replay=supported');
+    const room='00000000-0000-4000-8000-000000000002';
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('preserved draft');
+    await page.evaluate(r=>window.fixtureReplayContent(r,'Fresh edited message',20),room);
+    await page.getByText('Fresh edited message',{exact:true}).waitFor();
+    await page.evaluate(r=>window.fixtureReplayContent(r,null,21),room);
+    await page.getByText('[Message deleted]',{exact:true}).waitFor();
+    assert.equal(await composer.inputValue(),'preserved draft');
+    assert.equal(await page.evaluate(()=>window.fixtureContentAcks()),2);
+    assert.equal(await page.evaluate(()=>window.fixtureContentRequests()),0);
+  }finally{await browser?.close();await server.close();}
+});
