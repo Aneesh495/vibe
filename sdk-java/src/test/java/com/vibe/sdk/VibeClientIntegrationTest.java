@@ -1163,4 +1163,90 @@ class VibeClientIntegrationTest {
             }
         }
     }
+
+    @Test
+    void selectedContentRefreshReconcilesOfflineEditsWithoutAdvancingCursor(@TempDir Path clientDir) throws Exception {
+        var ownerCfg=VibeClientConfig.builder().host("127.0.0.1").port(tcpPort).tlsEnabled(false)
+                .deviceId("fixture-content-owner").storageDir(clientDir.resolve("owner")).build();
+        var readerCfg=VibeClientConfig.builder().host("127.0.0.1").port(tcpPort).tlsEnabled(false)
+                .deviceId("fixture-content-reader").storageDir(clientDir.resolve("reader")).build();
+        try (var owner=new VibeClient(ownerCfg)) {
+            owner.start().get(5,TimeUnit.SECONDS);
+            var auth=owner.register("snapshotreader","fixture-pass","Snapshot","Fixture","").get(5,TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(owner.createConversation(ConversationType.GROUP,"Snapshot fixture",List.of(auth.userId()))
+                    .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+            UUID conv=owner.storage().getAllConversations().getFirst().conversationId();
+            UUID parentId, replyId, unchangedId;
+            long before;
+            try (var reader=new VibeClient(readerCfg)) {
+                var events=new LinkedBlockingQueue<ConversationEventPayload>();
+                reader.addListener(new VibeClientListener() {
+                    @Override public void onMessageReceived(ConversationEventPayload event) {
+                        if (event.eventType()==ConversationEventPayload.EVENT_MESSAGE_SENT) events.offer(event);
+                    }
+                });
+                reader.start().get(5,TimeUnit.SECONDS);
+                assertThat(reader.login("snapshotreader","fixture-pass").get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                reader.storage().saveConversation(new StoredConversation(conv,ConversationType.GROUP,"Snapshot fixture",1L,0L,0));
+                assertThat(owner.sendMessage(conv,"parent original",null).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                var parent=events.poll(5,TimeUnit.SECONDS);
+                assertThat(parent).isNotNull();
+                parentId=MessageSentEvent.decode(parent.eventId(),conv,parent.seqNumber(),parent.senderUserId(),
+                        parent.timestamp(),ByteBuffer.wrap(parent.payload())).messageId();
+                assertThat(owner.sendMessage(conv,"reply original",null,parentId).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                var reply=events.poll(5,TimeUnit.SECONDS);
+                assertThat(reply).isNotNull();
+                replyId=MessageSentEvent.decode(reply.eventId(),conv,reply.seqNumber(),reply.senderUserId(),
+                        reply.timestamp(),ByteBuffer.wrap(reply.payload())).messageId();
+                assertThat(owner.sendMessage(conv,"unchanged",null).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                var unchanged=events.poll(5,TimeUnit.SECONDS);
+                assertThat(unchanged).isNotNull();
+                unchangedId=MessageSentEvent.decode(unchanged.eventId(),conv,unchanged.seqNumber(),unchanged.senderUserId(),
+                        unchanged.timestamp(),ByteBuffer.wrap(unchanged.payload())).messageId();
+                before=reader.storage().getConversation(conv).orElseThrow().lastSeq();
+                assertThat(before).isEqualTo(unchanged.seqNumber());
+            }
+            var edit=new com.vibe.domain.command.EditMessageCommand(UUID.randomUUID(),System.currentTimeMillis(),
+                    auth.userId(),ownerCfg.deviceId(),"edit-"+UUID.randomUUID(),replyId,conv,"offline edited");
+            var editBytes=edit.encode();
+            byte[] editBody=new byte[editBytes.remaining()]; editBytes.get(editBody);
+            var editFrame=com.vibe.protocol.Frame.create(FrameType.COMMAND,901001L,
+                    new CommandPayload(CommandType.EDIT_MESSAGE,edit.clientMessageId(),conv,editBody).encode());
+            assertThat(CommandResultPayload.decode(owner.sendRequest(editFrame,901001L).get(5,TimeUnit.SECONDS)
+                    .payload().duplicate()).isSuccess()).isTrue();
+            var deletion=new com.vibe.domain.command.DeleteMessageCommand(UUID.randomUUID(),System.currentTimeMillis(),
+                    auth.userId(),ownerCfg.deviceId(),"delete-"+UUID.randomUUID(),parentId,conv);
+            var deleteBytes=deletion.encode();
+            byte[] deleteBody=new byte[deleteBytes.remaining()]; deleteBytes.get(deleteBody);
+            var deleteFrame=com.vibe.protocol.Frame.create(FrameType.COMMAND,901002L,
+                    new CommandPayload(CommandType.DELETE_MESSAGE,deletion.clientMessageId(),conv,deleteBody).encode());
+            assertThat(CommandResultPayload.decode(owner.sendRequest(deleteFrame,901002L).get(5,TimeUnit.SECONDS)
+                    .payload().duplicate()).isSuccess()).isTrue();
+            try (var reader=new VibeClient(readerCfg)) {
+                var errors=new LinkedBlockingQueue<String>();
+                reader.addListener(new VibeClientListener() {
+                    @Override public void onError(String code,String message) { errors.offer(code); }
+                });
+                reader.start().get(5,TimeUnit.SECONDS);
+                assertThat(reader.login("snapshotreader","fixture-pass").get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                assertThat(reader.storage().getConversation(conv).orElseThrow().lastSeq()).isEqualTo(before);
+                assertThat(reader.storage().getMessages(conv,10,0)).extracting(StoredMessage::content)
+                        .containsExactly("unchanged","reply original","parent original");
+                assertThat(reader.refreshMessageContent(conv,replyId).get(5,TimeUnit.SECONDS)).isTrue();
+                assertThat(reader.refreshMessageContent(conv,parentId).get(5,TimeUnit.SECONDS)).isTrue();
+                assertThat(reader.refreshMessageContent(conv,unchangedId).get(5,TimeUnit.SECONDS)).isFalse();
+                assertThat(errors).as("unmutated selected query is not a user-visible transport error").isEmpty();
+                assertThat(reader.storage().getConversation(conv).orElseThrow().lastSeq()).isEqualTo(before);
+                var db=reader.storage().databasePath();
+                var dbName=db.getFileName().toString();
+                try (var reopened=new com.vibe.sdk.storage.SqliteClientStorage(db.getParent(),dbName.substring(0,dbName.length()-3))) {
+                    var rows=reopened.getMessages(conv,10,0);
+                    assertThat(rows).extracting(StoredMessage::content).containsExactly("unchanged","offline edited","[Message deleted]");
+                    assertThat(rows.get(1).replyToMessageId()).isEqualTo(parentId);
+                    assertThat(reopened.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(before);
+                }
+            }
+        }
+    }
 }
