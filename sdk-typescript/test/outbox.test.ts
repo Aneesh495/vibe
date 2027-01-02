@@ -1437,3 +1437,126 @@ test('live message mutation is author-scoped, versioned and terminal on deletion
   assert.equal(row().content,'[Message deleted]');
   assert.equal(row().deleted,true);
 });
+
+
+function selectedContentFrame(cid:bigint,content:string|null,seq=20n, sender='alice',
+    actor='alice',parent=reactionMessage,sendSeq=10n,reply?:string) {
+  const text=content??'';
+  const buf=new ArrayBuffer(66+BufferUtil.stringByteLength(sender)+BufferUtil.stringByteLength(actor)+
+    BufferUtil.stringByteLength(text)+(reply?16:0));
+  const v=new DataView(buf);
+  BufferUtil.writeUUID(v,0,conversation);
+  BufferUtil.writeUUID(v,16,parent);
+  v.setBigInt64(32,sendSeq,false);v.setBigInt64(40,seq,false);v.setBigInt64(48,100n,false);
+  v.setBigInt64(56,1234n,false);
+  let at=BufferUtil.writeString(v,64,sender);
+  at=BufferUtil.writeString(v,at,actor);
+  v.setUint8(at++,reply?1:0);
+  if(reply)at=BufferUtil.writeUUID(v,at,reply);
+  v.setUint8(at++,content===null?1:0);
+  BufferUtil.writeString(v,at,text);
+  return Frame.create(FrameType.CONTENT_SNAPSHOT_RESULT,cid,new Uint8Array(buf));
+}
+function selectedUnavailable(cid:bigint){
+  const b=new ArrayBuffer(2+BufferUtil.stringByteLength('Content snapshot unavailable')+4);
+  const v=new DataView(b);v.setUint16(0,ErrorCode.DOMAIN_MESSAGE_NOT_FOUND,false);
+  BufferUtil.writeBytes(v,BufferUtil.writeString(v,2,'Content snapshot unavailable'),new Uint8Array());
+  return Frame.create(FrameType.ERROR,cid,new Uint8Array(b));
+}
+
+test('selected message content recovery scopes edits, deletion and never acknowledges the watermark',async()=>{
+  installStorage();
+  const h=harness('alice');
+  const handshake=(h.sdk as unknown as {sendHandshake():void}).sendHandshake;
+  await h.sdk.login('alice','synthetic');
+  reactionParent(h.sdk.storage);
+  const sent:Frame[]=[];
+  Object.assign(h.transport,{send(frame:Frame){sent.push(frame);return true;}});
+  assert.throws(()=>h.sdk.refreshMessageContent(conversation,reactionMessage));
+  h.setReply(async f=>{
+    const bytes=new Uint8Array(42),v=new DataView(bytes.buffer);
+    v.setUint16(20,16,false);v.setUint32(38,0x400,false);
+    assert.equal(new DataView(f.payload.buffer,f.payload.byteOffset,f.payload.byteLength).getUint32(f.payload.length-4,false)&0x400,0x400);
+    return Frame.create(FrameType.HANDSHAKE_ACK,f.header.correlationId,bytes);
+  });
+  handshake.call(h.sdk);await tick();
+  assert.equal(h.sdk.canRefreshContent,true);
+  const receive=(h.sdk as unknown as {handleIncomingFrame(f:Frame):void}).handleIncomingFrame;
+  const row=()=>h.sdk.storage.getMessages(conversation)[0];
+  let mutations=0;h.sdk.on('messageMutated',()=>{mutations++;});
+  const edit=h.sdk.refreshMessageContent(conversation,reactionMessage);
+  const request=sent.at(-1)!;const cid=request.header.correlationId;
+  assert.equal(request.header.type,FrameType.CONTENT_SNAPSHOT_REQUEST);
+  assert.equal(request.payload.length,32);assert.ok(cid<0n);
+  assert.throws(()=>h.sdk.refreshMessageContent(conversation,reactionMessage),/pending/);
+  receive.call(h.sdk,selectedContentFrame(cid,'offline edit'));
+  assert.equal(await edit,'applied');assert.equal(row().content,'offline edit');assert.equal(row().seqNumber,10n);
+  assert.equal(mutations,1);assert.equal(sent.length,1);
+  const same=h.sdk.refreshMessageContent(conversation,reactionMessage);
+  receive.call(h.sdk,selectedContentFrame(sent.at(-1)!.header.correlationId,'offline edit'));
+  assert.equal(await same,'known');assert.equal(mutations,1);
+  for(const bad of [
+    (id:bigint)=>selectedContentFrame(id,'stale',19n),
+    (id:bigint)=>selectedContentFrame(id,'conflict',20n),
+    (id:bigint)=>selectedContentFrame(id,'wrong sender',22n,'bob'),
+    (id:bigint)=>selectedContentFrame(id,'wrong send',22n,'alice','alice',reactionMessage,11n),
+    (id:bigint)=>selectedContentFrame(id,'wrong parent',22n,'alice','alice','ffffffff-ffff-4fff-8fff-ffffffffffff'),
+    (id:bigint)=>selectedContentFrame(id,'wrong reply',22n,'alice','alice',reactionMessage,10n,'ffffffff-ffff-4fff-8fff-ffffffffffff'),
+    (id:bigint)=>Frame.create(FrameType.CONTENT_SNAPSHOT_RESULT,id,new Uint8Array(72)),
+  ]){
+    const pending=h.sdk.refreshMessageContent(conversation,reactionMessage);
+    receive.call(h.sdk,bad(sent.at(-1)!.header.correlationId));
+    await assert.rejects(pending);assert.equal(row().content,'offline edit');
+  }
+  const unavailable=h.sdk.refreshMessageContent(conversation,reactionMessage);
+  receive.call(h.sdk,selectedUnavailable(sent.at(-1)!.header.correlationId));
+  assert.equal(await unavailable,'unavailable');assert.equal(row().content,'offline edit');
+  h.sdk.config.ackTimeoutMs=10;
+  const timeout=h.sdk.refreshMessageContent(conversation,reactionMessage);
+  const timedOut=sent.at(-1)!.header.correlationId;await assert.rejects(timeout,/timed out/);
+  receive.call(h.sdk,selectedContentFrame(timedOut,'late',24n));assert.equal(row().content,'offline edit');
+  const deletion=h.sdk.refreshMessageContent(conversation,reactionMessage);
+  receive.call(h.sdk,selectedContentFrame(sent.at(-1)!.header.correlationId,null,25n,'alice','owner'));
+  assert.equal(await deletion,'applied');assert.equal(row().deleted,true);assert.equal(row().seqNumber,10n);
+  assert.deepEqual(row().reactions,{});assert.equal(mutations,2);
+  const resurrection=h.sdk.refreshMessageContent(conversation,reactionMessage);
+  receive.call(h.sdk,selectedContentFrame(sent.at(-1)!.header.correlationId,'resurrected',26n));
+  await assert.rejects(resurrection);assert.equal(row().deleted,true);
+  const switching=h.sdk.refreshMessageContent(conversation,reactionMessage);
+  const oldCid=sent.at(-1)!.header.correlationId;const rejected=assert.rejects(switching,/scope changed/);
+  h.setUser('bob');await h.sdk.login('bob','synthetic');await rejected;
+  receive.call(h.sdk,selectedContentFrame(oldCid,null,25n,'alice','owner'));
+  assert.equal(h.sdk.storage.getMessages(conversation).length,0);
+  assert.ok(sent.every(frame=>frame.header.type===FrameType.CONTENT_SNAPSHOT_REQUEST));
+});
+
+test('same-account reconnect requests bounded known parent content after authentication',async()=>{
+  installStorage();
+  const h=harness('alice');
+  await h.sdk.login('alice','synthetic');
+  h.sdk.storage.saveConversation({conversationId:conversation,title:'known',type:'GROUP' as any,createdAt:0,lastSeq:10n,unreadCount:0});
+  reactionParent(h.sdk.storage);
+  const sent:Frame[]=[];
+  Object.assign(h.transport,{send(frame:Frame){sent.push(frame);return true;}});
+  const previousSend=h.sdk.send.bind(h.sdk);
+  Object.assign(h.sdk,{send(frame:Frame,cid:bigint){
+    if(frame.header.type===FrameType.HANDSHAKE){
+      const b=new Uint8Array(42),v=new DataView(b.buffer);v.setUint16(20,16,false);v.setUint32(38,0x400,false);
+      return Promise.resolve(Frame.create(FrameType.HANDSHAKE_ACK,cid,b));
+    }
+    return previousSend(frame,cid);
+  }});
+  const state=(h.sdk as unknown as {handleStateChange(s:string):void}).handleStateChange;
+  h.transport.open=false;state.call(h.sdk,'CLOSED');
+  h.transport.open=true;state.call(h.sdk,'OPEN');
+  for(let i=0;i<5;i++)await tick();
+  assert.equal(h.sdk.isSessionAuthenticated,true);
+  const queries=sent.filter(f=>f.header.type===FrameType.CONTENT_SNAPSHOT_REQUEST);
+  assert.equal(queries.length,1);
+  const receive=(h.sdk as unknown as {handleIncomingFrame(f:Frame):void}).handleIncomingFrame;
+  receive.call(h.sdk,selectedContentFrame(queries[0].header.correlationId,'updated offline'));
+  await tick();
+  assert.equal(h.sdk.storage.getMessages(conversation)[0].content,'updated offline');
+  assert.equal(h.sdk.storage.getAllConversations()[0].lastSeq,10n);
+  assert.ok(!sent.some(f=>f.header.type===FrameType.ACKNOWLEDGE));
+});

@@ -87,6 +87,7 @@ export function encodeHandshake(h: HandshakePayload): Uint8Array {
 // Optional suffix on an ACK, only emitted for a requested capability.
 export const CAP_SELECTED_REACTION_SNAPSHOT = 0x100;
 export const CAP_SELECTED_REACTION_RECEIPT = 0x200;
+export const CAP_SELECTED_CONTENT_SNAPSHOT = 0x400;
 export function handshakeGrantedCapabilities(bytes: Uint8Array): number {
   if (bytes.byteLength < 22) return 0;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -376,4 +377,60 @@ export function decodeError(bytes: Uint8Array): ErrorPayload {
   const { value: message, nextOffset } = BufferUtil.readString(view, 2);
   const { value: details } = BufferUtil.readBytes(view, nextOffset);
   return { errorCode, message, details };
+}
+
+
+// 0x10: exactly two UUIDs, with no delivery or replay cursor.
+export function encodeContentSnapshotRequest(conversationId: string, messageId: string): Uint8Array {
+  const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!uuid.test(conversationId) || !uuid.test(messageId)) throw new Error('Invalid content snapshot identity');
+  const view=new DataView(new ArrayBuffer(32));
+  BufferUtil.writeUUID(view,0,conversationId);
+  BufferUtil.writeUUID(view,16,messageId);
+  return new Uint8Array(view.buffer);
+}
+
+export interface ContentSnapshotPayload {
+  conversationId:string; messageId:string; sendSeq:bigint; mutationSeq:bigint; watermark:bigint;
+  editedAt:bigint; senderUserId:string; mutationActorUserId:string;
+  replyToMessageId?:string; deleted:boolean; content:string;
+}
+
+// 0x11: exact Java signed-long/short UTF-8 encoding; bound every read to
+// the frame slice and reject trailing bytes, malformed flags and text.
+export function decodeContentSnapshot(bytes:Uint8Array):ContentSnapshotPayload {
+  if (bytes.length<72 || bytes.length>65536) throw new Error('Invalid content snapshot size');
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const conversationId=BufferUtil.readUUID(view,0).value, messageId=BufferUtil.readUUID(view,16).value;
+  const sendSeq=view.getBigInt64(32,false), mutationSeq=view.getBigInt64(40,false);
+  const watermark=view.getBigInt64(48,false), editedAt=view.getBigInt64(56,false);
+  let at=64;
+  const utf8=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
+  const text=()=>{
+    if(at+2>bytes.length)throw new Error('Truncated content snapshot text');
+    const length=view.getUint16(at,false); at+=2;
+    if(at+length>bytes.length)throw new Error('Truncated content snapshot text');
+    const value=utf8.decode(bytes.subarray(at,at+length)); at+=length;
+    return value;
+  };
+  const flag=()=>{
+    if(at>=bytes.length)throw new Error('Truncated content snapshot flag');
+    const value=view.getUint8(at++);
+    if(value>1)throw new Error('Invalid content snapshot flag');
+    return value===1;
+  };
+  const senderUserId=text(), mutationActorUserId=text();
+  let replyToMessageId:string|undefined;
+  if(flag()){
+    if(at+16>bytes.length)throw new Error('Truncated content snapshot reply');
+    replyToMessageId=BufferUtil.readUUID(view,at).value; at+=16;
+  }
+  const deleted=flag(), content=text();
+  // Java String.isBlank uses Character.isWhitespace, not JS trim().
+  const blank=/^[\u0009-\u000d\u001c-\u0020\u1680\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000]*$/u;
+  if(at!==bytes.length || sendSeq<=0n || mutationSeq<=sendSeq || watermark<mutationSeq ||
+      blank.test(senderUserId) || blank.test(mutationActorUserId) || (deleted&&content!==''))
+    throw new Error('Invalid content snapshot identity or length');
+  return {conversationId,messageId,sendSeq,mutationSeq,watermark,editedAt,senderUserId,
+    mutationActorUserId,...(replyToMessageId===undefined?{}:{replyToMessageId}),deleted,content};
 }

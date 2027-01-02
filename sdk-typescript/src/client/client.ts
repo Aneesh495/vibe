@@ -5,6 +5,9 @@ import {
   BufferUtil,
   CAP_SELECTED_REACTION_SNAPSHOT,
   CAP_SELECTED_REACTION_RECEIPT,
+  CAP_SELECTED_CONTENT_SNAPSHOT,
+  decodeContentSnapshot,
+  encodeContentSnapshotRequest,
   handshakeGrantedCapabilities,
   CommandPayload,
   CommandResultPayload,
@@ -77,6 +80,10 @@ export class VibeClient {
       (this.grantedCapabilities & (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT)) ===
         (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT);
   }
+  public get canRefreshContent(): boolean {
+    return this.isTransportOpen && this.isSessionAuthenticated &&
+      (this.grantedCapabilities & CAP_SELECTED_CONTENT_SNAPSHOT) !== 0;
+  }
   public get canReauthenticate(): boolean {
     return !this.authReady && !!this.authenticatedUserId && !!this.sessionUsername &&
       this.transport.isOpen() && this.handshakeGeneration===this.authGeneration &&
@@ -96,6 +103,11 @@ export class VibeClient {
     conversationId: string; messageId: string; generation: number; storage: VibeClientStorage;
     resolve: (status: 'complete' | 'unavailable') => void; reject: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
+  }>();
+  private selectedContentRefreshes = new Map<bigint, {
+    conversationId:string; messageId:string; generation:number; storage:VibeClientStorage;
+    resolve:(status:'applied'|'known'|'unavailable')=>void; reject:(error:Error)=>void;
+    timer:ReturnType<typeof setTimeout>;
   }>();
   private listeners: { [K in keyof VibeEventMap]?: VibeEventMap[K][] } = {};
 
@@ -222,7 +234,7 @@ export class VibeClient {
       clientVersionNumber: 1,
       clientVersionString: this.config.clientVersion,
       deviceId: this.config.deviceId,
-      flags: CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT,
+      flags: CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT | CAP_SELECTED_CONTENT_SNAPSHOT,
     });
     const frame = Frame.create(FrameType.HANDSHAKE, cid, payload);
     this.send(frame, cid).then(ack => {
@@ -232,7 +244,7 @@ export class VibeClient {
         this.emit('handshakeFailed');
         return;
       }
-      this.grantedCapabilities=handshakeGrantedCapabilities(ack.payload) & (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT);
+      this.grantedCapabilities=handshakeGrantedCapabilities(ack.payload) & (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT | CAP_SELECTED_CONTENT_SNAPSHOT);
       this.handshakeGeneration=generation;
       this.emit('handshakeReady');
       this.emit('rawFrame', 'RX', 'HANDSHAKE_ACK', cid.toString(), ack.payload.length, 'Handshake accepted by server');
@@ -638,6 +650,56 @@ export class VibeClient {
     });
   }
 
+  /** Reconcile a known message without replaying or acknowledging a conversation. */
+  public refreshMessageContent(conversationId:string,messageId:string):Promise<'applied'|'known'|'unavailable'> {
+    if(!this.canRefreshContent)throw new Error('Content refresh requires a negotiated live session');
+    const payload=encodeContentSnapshotRequest(conversationId,messageId);
+    const row=this.storage.getMessages(conversationId).find(m=>m.messageId===messageId);
+    if(!row||row.seqNumber<=0n||![MessageDeliveryStatus.COMMITTED,MessageDeliveryStatus.DELIVERED,MessageDeliveryStatus.READ].includes(row.status))
+      throw new Error('Content refresh requires a known committed message');
+    if(this.selectedContentRefreshes.size>=32||[...this.selectedContentRefreshes.values()].some(r=>
+      r.conversationId===conversationId&&r.messageId===messageId))
+      throw new Error('Content refresh already pending or at capacity');
+    const cid=-this.nextCorrelationId();
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{
+        this.selectedContentRefreshes.delete(cid);
+        reject(new Error('Content refresh timed out'));
+      },this.config.ackTimeoutMs);
+      this.selectedContentRefreshes.set(cid,{conversationId,messageId,generation:this.authGeneration,storage:this.activeStorage,
+        resolve,reject,timer});
+      try{
+        if(!this.transport.send(Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST,cid,payload)))
+          throw new Error('Content refresh could not be sent');
+      }catch{
+        clearTimeout(timer);
+        this.selectedContentRefreshes.delete(cid);
+        reject(new Error('Content refresh could not be sent'));
+      }
+    });
+  }
+
+  private refreshKnownContent():void {
+    if(!this.canRefreshContent)return;
+    const storage=this.activeStorage,generation=this.authGeneration;
+    const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    // Bound the reconnect work globally, not per conversation. Older
+    // known parents remain available through the explicit query method.
+    let count=0;
+    for(const conv of storage.getAllConversations()){
+      if(!uuid.test(conv.conversationId))continue;
+      const rows=storage.getMessages(conv.conversationId);
+      for(let i=rows.length-1;i>=0;i--){
+        if(count>=32||generation!==this.authGeneration||storage!==this.activeStorage||!this.canRefreshContent)return;
+        const row=rows[i];
+        if(row.deleted||row.seqNumber<=0n||!uuid.test(row.messageId)||
+          ![MessageDeliveryStatus.COMMITTED,MessageDeliveryStatus.DELIVERED,MessageDeliveryStatus.READ].includes(row.status))continue;
+        try{void this.refreshMessageContent(conv.conversationId,row.messageId).catch(()=>{});count++;}
+        catch{/* Invalid local cache entry or already pending. */}
+      }
+    }
+  }
+
   private resubscribeConversations(): void {
     for (const conv of this.storage.getAllConversations()) {
       // Conversation metadata is an optional local cache, independently
@@ -646,6 +708,7 @@ export class VibeClient {
       try { this.subscribe(conv.conversationId, conv.lastSeq); }
       catch { /* Ignore this cache entry; continue with the durable queue. */ }
     }
+    this.refreshKnownContent();
   }
 
   private acceptReactionSnapshot(event: ConversationEventPayload,
@@ -680,6 +743,36 @@ export class VibeClient {
 
   private handleIncomingFrame(frame: Frame): void {
     const cid = frame.header.correlationId;
+    const contentRefresh=this.selectedContentRefreshes.get(cid);
+    if(contentRefresh){
+      clearTimeout(contentRefresh.timer);
+      this.selectedContentRefreshes.delete(cid);
+      try{
+        if(!this.canRefreshContent||contentRefresh.generation!==this.authGeneration||contentRefresh.storage!==this.activeStorage)
+          throw new Error('Content refresh scope changed');
+        if(frame.header.type===FrameType.ERROR){
+          const error=decodeError(frame.payload);
+          if(error.errorCode===ErrorCode.DOMAIN_MESSAGE_NOT_FOUND){contentRefresh.resolve('unavailable');return;}
+          throw new Error('Content refresh was not confirmed');
+        }
+        if(frame.header.type!==FrameType.CONTENT_SNAPSHOT_RESULT)throw new Error('Invalid content refresh frame');
+        const body=decodeContentSnapshot(frame.payload);
+        if(body.conversationId!==contentRefresh.conversationId||body.messageId!==contentRefresh.messageId)
+          throw new Error('Content refresh identity mismatch');
+        const row=contentRefresh.storage.getMessages(body.conversationId).find(m=>m.messageId===body.messageId);
+        if(!row||row.seqNumber!==body.sendSeq||row.senderId!==body.senderUserId||row.replyToMessageId!==body.replyToMessageId)
+          throw new Error('Content refresh does not match known message');
+        if(row.mutationSeq!==undefined&&body.mutationSeq<row.mutationSeq)throw new Error('Stale content refresh');
+        const applied=contentRefresh.storage.applyMessageMutation(body.conversationId,body.messageId,
+          body.mutationActorUserId,body.mutationSeq,body.deleted?null:body.content);
+        if(applied==='rejected')throw new Error('Content refresh conflicts with known state');
+        if(applied==='applied')this.emit('messageMutated',body.conversationId,body.messageId);
+        contentRefresh.resolve(applied);
+      }catch(error){contentRefresh.reject(error instanceof Error?error:new Error('Invalid content refresh'));}
+      return;
+    }
+    // A content query is never an ordinary delivered event.
+    if(frame.header.type===FrameType.CONTENT_SNAPSHOT_RESULT)return;
     const refresh=this.selectedRefreshes.get(cid);
     if (refresh) {
       clearTimeout(refresh.timer);
@@ -929,6 +1022,11 @@ export class VibeClient {
       request.reject(err);
     }
     this.selectedRefreshes.clear();
+    for(const request of this.selectedContentRefreshes.values()){
+      clearTimeout(request.timer);
+      request.reject(err);
+    }
+    this.selectedContentRefreshes.clear();
   }
 
   private ensureAuth(): void {

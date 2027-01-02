@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert';
 import {
   decodeAuthResult,
+  decodeContentSnapshot,
+  encodeContentSnapshotRequest,
   decodeCommandResult,
   decodeError,
   encodeAcknowledge,
@@ -104,4 +106,26 @@ test('matches a complete Java message command without an attachment or reply', (
     + '00300000000000004000800000000000000100000000000000040005616c69636500056465762d61'
     + '00066d73672dcf8000000000000040008000000000000002f234567812341234fedc123456789abc'
     + '000d6f66666c696e6520776f726b730000');
+});
+
+
+test('selected content request and response match the Java literal fixture',()=>{
+  const conversationId='f2345678-1234-1234-fedc-123456789abc',messageId='00000000-0000-4000-8000-000000000003',replyToMessageId='00000000-0000-4000-8000-000000000004';
+  const expected='f234567812341234fedc123456789abc00000000000040008000000000000003000000000000000a0000000000000014000000000000003200000000000004d20005616c6963650005616c6963650100000000000040008000000000000004000006cf80f09f9982';
+  assert.equal(Buffer.from(encodeContentSnapshotRequest(conversationId,messageId)).toString('hex'),expected.slice(0,64));
+  const frame=Uint8Array.from(Buffer.from(expected,'hex'));
+  const bounded=new Uint8Array(frame.length+6); bounded.set(frame,3);
+  const decoded=decodeContentSnapshot(bounded.subarray(3,3+frame.length));
+  assert.deepEqual(decoded,{conversationId,messageId,sendSeq:10n,mutationSeq:20n,watermark:50n,editedAt:1234n,
+    senderUserId:'alice',mutationActorUserId:'alice',replyToMessageId,deleted:false,content:'π🙂'});
+  for(let length=0;length<frame.length;length++)assert.throws(()=>decodeContentSnapshot(frame.subarray(0,length)));
+  assert.throws(()=>decodeContentSnapshot(Uint8Array.from([...frame,0])));
+  const bad=(offset:number,value:number)=>{const copy=frame.slice();copy[offset]=value;return copy;};
+  assert.throws(()=>decodeContentSnapshot(bad(66,0xff))); // sender UTF-8
+  assert.throws(()=>decodeContentSnapshot(bad(78,2))); // reply flag
+  assert.throws(()=>decodeContentSnapshot(bad(95,1))); // deleted with content
+  assert.throws(()=>decodeContentSnapshot(bad(47,10))); // mutation equals original send
+  assert.throws(()=>decodeContentSnapshot(bad(55,9))); // watermark before mutation
+  assert.throws(()=>decodeContentSnapshot(new Uint8Array(65537)));
+  assert.throws(()=>encodeContentSnapshotRequest('bad',messageId));
 });
