@@ -589,4 +589,58 @@ class DomainStateMachineTest {
                 .isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND);
         assertThat(stateMachine.getConversation(conv).currentSeq()).isEqualTo(before);
     }
+
+    @Test
+    void snapshotRetainsCommittedMutationSequenceAndActorAcrossRestore() throws Exception {
+        registerTestUser("alice", "user-alice");
+        registerTestUser("bob", "user-bob");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(), 10L,
+                "user-alice", "dev", "create-version", conv, ConversationType.GROUP, "Group",
+                List.of("user-alice", "user-bob"))).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 100L,
+                "user-bob", "dev", "send-version", message, conv, "Initial", null)).assignedSeq()).isEqualTo(1);
+        var edit = new EditMessageCommand(UUID.randomUUID(), 90L,
+                "user-bob", "dev", "edit-version", message, conv, "Edited");
+        assertThat(stateMachine.apply(edit).assignedSeq()).isEqualTo(2);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var edited = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(stateMachine))
+                .path("messages").get(0);
+        assertThat(edited.path("seq").asLong()).isEqualTo(1);
+        assertThat(edited.path("mutationSeq").asLong()).isEqualTo(2);
+        assertThat(edited.path("mutationActorUserId").asText()).isEqualTo("user-bob");
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(
+                com.vibe.domain.state.SnapshotCodec.serialize(stateMachine)));
+        assertThat(restored.apply(edit).assignedSeq()).isEqualTo(2);
+        assertThat(restored.apply(new AddReactionCommand(UUID.randomUUID(), 80L,
+                "user-bob", "dev", "version-reaction", message, conv, "thumb")).assignedSeq()).isEqualTo(3);
+        var deletion = new DeleteMessageCommand(UUID.randomUUID(), 70L,
+                "user-alice", "dev", "delete-version", message, conv);
+        assertThat(restored.apply(deletion).assignedSeq()).isEqualTo(4);
+        var deleted = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(restored));
+        var row = deleted.path("messages").get(0);
+        assertThat(row.path("seq").asLong()).isEqualTo(1);
+        assertThat(row.path("mutationSeq").asLong()).isEqualTo(4);
+        assertThat(row.path("mutationActorUserId").asText()).isEqualTo("user-alice");
+        assertThat(row.path("deleted").asBoolean()).isTrue();
+        assertThat(row.path("editedAt").asLong()).isEqualTo(70);
+        var again = new DomainStateMachine();
+        again.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(deleted)));
+        assertThat(again.apply(deletion).assignedSeq()).isEqualTo(4);
+        assertThat(again.getConversation(conv).currentSeq()).isEqualTo(4);
+        var after = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(again))
+                .path("messages").get(0);
+        assertThat(after.path("mutationSeq").asLong()).isEqualTo(4);
+        assertThat(after.path("mutationActorUserId").asText()).isEqualTo("user-alice");
+        // Historical snapshots cannot recover the actor or sequence from wall time or sender.
+        ((com.fasterxml.jackson.databind.node.ObjectNode) row).remove(List.of("mutationSeq", "mutationActorUserId"));
+        var legacy = new DomainStateMachine();
+        legacy.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(deleted)));
+        var unknown = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(legacy))
+                .path("messages").get(0);
+        assertThat(unknown.path("mutationSeq").asLong()).isZero();
+        assertThat(unknown.path("mutationActorUserId").isNull()).isTrue();
+        assertThat(unknown.path("deleted").asBoolean()).isTrue();
+    }
 }

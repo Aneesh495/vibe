@@ -17,6 +17,9 @@ public final class Message {
     private final long sentAt;
     private long editedAt;
     private boolean deleted;
+    // Zero/null means no recorded committed content mutation (including legacy snapshots).
+    private long mutationSeq;
+    private String mutationActorUserId;
     private final Map<String, Set<String>> reactions = new ConcurrentHashMap<>();
     private AttachmentInfo attachment;
     private final UUID replyToMessageId;
@@ -49,6 +52,25 @@ public final class Message {
             AttachmentInfo attachment,
             UUID replyToMessageId
     ) {
+        this(messageId, conversationId, seq, senderUserId, clientMessageId, content, sentAt,
+                editedAt, deleted, attachment, replyToMessageId, 0L, null);
+    }
+
+    public Message(
+            UUID messageId,
+            UUID conversationId,
+            long seq,
+            String senderUserId,
+            String clientMessageId,
+            String content,
+            long sentAt,
+            long editedAt,
+            boolean deleted,
+            AttachmentInfo attachment,
+            UUID replyToMessageId,
+            long mutationSeq,
+            String mutationActorUserId
+    ) {
         this.messageId = Objects.requireNonNull(messageId, "messageId must not be null");
         this.conversationId = Objects.requireNonNull(conversationId, "conversationId must not be null");
         this.seq = seq;
@@ -60,6 +82,10 @@ public final class Message {
         this.deleted = deleted;
         this.attachment = attachment;
         this.replyToMessageId = replyToMessageId;
+        if (mutationSeq > seq && mutationActorUserId != null && !mutationActorUserId.isBlank()) {
+            this.mutationSeq = mutationSeq;
+            this.mutationActorUserId = mutationActorUserId;
+        }
     }
 
     public UUID replyToMessageId() {
@@ -114,19 +140,47 @@ public final class Message {
         return Collections.unmodifiableMap(reactions);
     }
 
+    public long mutationSeq() {
+        return mutationSeq;
+    }
+
+    public String mutationActorUserId() {
+        return mutationActorUserId;
+    }
+
     public void edit(String newContent, long timestamp) {
+        edit(newContent, timestamp, 0L, null);
+    }
+
+    public void edit(String newContent, long timestamp, long committedSeq, String actorUserId) {
         if (!deleted) {
             this.content = Objects.requireNonNull(newContent, "content must not be null");
             this.editedAt = timestamp;
+            recordMutation(committedSeq, actorUserId);
         }
     }
 
     public void delete(long timestamp) {
+        delete(timestamp, 0L, null);
+    }
+
+    public void delete(long timestamp, long committedSeq, String actorUserId) {
         this.deleted = true;
+        recordMutation(committedSeq, actorUserId);
         this.content = "[Message deleted]";
         this.editedAt = timestamp;
         this.attachment = null;
         this.reactions.clear();
+    }
+
+    private void recordMutation(long committedSeq, String actorUserId) {
+        if (committedSeq > seq && actorUserId != null && !actorUserId.isBlank()) {
+            this.mutationSeq = committedSeq;
+            this.mutationActorUserId = actorUserId;
+        } else {
+            this.mutationSeq = 0L;
+            this.mutationActorUserId = null;
+        }
     }
 
     public void addReaction(String emoji, String userId) {
@@ -148,7 +202,8 @@ public final class Message {
         reactions.forEach((k, v) -> copiedReactions.put(k, new ArrayList<>(v)));
         return new MessageSnapshot(
                 messageId, conversationId, seq, senderUserId, clientMessageId,
-                content, sentAt, editedAt, deleted, attachment, copiedReactions, replyToMessageId
+                content, sentAt, editedAt, deleted, attachment, copiedReactions, replyToMessageId,
+                mutationSeq, mutationActorUserId
         );
     }
 
@@ -164,8 +219,28 @@ public final class Message {
             boolean deleted,
             AttachmentInfo attachment,
             Map<String, List<String>> reactions,
-            UUID replyToMessageId
+            UUID replyToMessageId,
+            long mutationSeq,
+            String mutationActorUserId
     ) {
+        public MessageSnapshot(
+                UUID messageId,
+                UUID conversationId,
+                long seq,
+                String senderUserId,
+                String clientMessageId,
+                String content,
+                long sentAt,
+                long editedAt,
+                boolean deleted,
+                AttachmentInfo attachment,
+                Map<String, List<String>> reactions,
+                UUID replyToMessageId
+        ) {
+            this(messageId, conversationId, seq, senderUserId, clientMessageId, content, sentAt,
+                    editedAt, deleted, attachment, reactions, replyToMessageId, 0L, null);
+        }
+
         public MessageSnapshot(
                 UUID messageId,
                 UUID conversationId,

@@ -450,7 +450,7 @@ public final class DomainStateMachine {
         }
 
         long assignedSeq = conv.nextSeq();
-        message.edit(cmd.newContent(), cmd.timestamp());
+        message.edit(cmd.newContent(), cmd.timestamp(), assignedSeq, cmd.callerUserId());
         searchIndex.updateMessage(message.messageId(), cmd.newContent(), cmd.timestamp());
 
         MessageEditedEvent event = new MessageEditedEvent(
@@ -489,7 +489,7 @@ public final class DomainStateMachine {
         }
 
         long assignedSeq = conv.nextSeq();
-        message.delete(cmd.timestamp());
+        message.delete(cmd.timestamp(), assignedSeq, cmd.callerUserId());
         searchIndex.removeMessage(message.messageId());
 
         MessageDeletedEvent event = new MessageDeletedEvent(
@@ -755,7 +755,7 @@ public final class DomainStateMachine {
                 Message msg = new Message(
                         m.messageId(), m.conversationId(), m.seq(), m.senderUserId(),
                         m.clientMessageId(), m.content(), m.sentAt(), m.editedAt(), m.deleted(), m.attachment(),
-                        m.replyToMessageId()
+                        m.replyToMessageId(), m.mutationSeq(), m.mutationActorUserId()
                 );
                 if (m.reactions() != null) {
                     m.reactions().forEach((emoji, userList) -> {
