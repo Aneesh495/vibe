@@ -4,6 +4,7 @@ import {
   AuthResultPayload,
   BufferUtil,
   CAP_SELECTED_REACTION_SNAPSHOT,
+  CAP_SELECTED_REACTION_RECEIPT,
   handshakeGrantedCapabilities,
   CommandPayload,
   CommandResultPayload,
@@ -71,7 +72,8 @@ export class VibeClient {
   public get isSessionAuthenticated(): boolean { return this.authReady && this.authenticatedUserId !== null; }
   public get canRefreshReactions(): boolean {
     return this.isTransportOpen && this.isSessionAuthenticated &&
-      (this.grantedCapabilities & CAP_SELECTED_REACTION_SNAPSHOT) !== 0;
+      (this.grantedCapabilities & (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT)) ===
+        (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT);
   }
   public get canReauthenticate(): boolean {
     return !this.authReady && !!this.authenticatedUserId && !!this.sessionUsername &&
@@ -88,6 +90,11 @@ export class VibeClient {
 
   private correlationSeq = 1n;
   private pendingRequests = new Map<bigint, { resolve: (f: Frame) => void; reject: (err: any) => void; timer: any }>();
+  private selectedRefreshes = new Map<bigint, {
+    conversationId: string; messageId: string; generation: number; storage: VibeClientStorage;
+    resolve: (status: 'complete' | 'unavailable') => void; reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
   private listeners: { [K in keyof VibeEventMap]?: VibeEventMap[K][] } = {};
 
   private authenticatedUserId: string | null = null;
@@ -213,7 +220,7 @@ export class VibeClient {
       clientVersionNumber: 1,
       clientVersionString: this.config.clientVersion,
       deviceId: this.config.deviceId,
-      flags: CAP_SELECTED_REACTION_SNAPSHOT,
+      flags: CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT,
     });
     const frame = Frame.create(FrameType.HANDSHAKE, cid, payload);
     this.send(frame, cid).then(ack => {
@@ -223,7 +230,7 @@ export class VibeClient {
         this.emit('handshakeFailed');
         return;
       }
-      this.grantedCapabilities=handshakeGrantedCapabilities(ack.payload) & CAP_SELECTED_REACTION_SNAPSHOT;
+      this.grantedCapabilities=handshakeGrantedCapabilities(ack.payload) & (CAP_SELECTED_REACTION_SNAPSHOT | CAP_SELECTED_REACTION_RECEIPT);
       this.handshakeGeneration=generation;
       this.emit('handshakeReady');
       this.emit('rawFrame', 'RX', 'HANDSHAKE_ACK', cid.toString(), ack.payload.length, 'Handshake accepted by server');
@@ -596,7 +603,7 @@ export class VibeClient {
     this.transport.send(frame);
   }
 
-  public refreshReactions(conversationId: string, messageId: string): void {
+  public refreshReactions(conversationId: string, messageId: string): Promise<'complete' | 'unavailable'> {
     if (!this.canRefreshReactions) throw new Error('Reaction refresh requires a negotiated live session');
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuid.test(conversationId) || !uuid.test(messageId) ||
@@ -605,8 +612,28 @@ export class VibeClient {
       throw new Error('Reaction refresh requires a known committed message');
     const payload = encodeSubscribe({conversationId, lastKnownSeq: 0n, limit: 0,
       reactionParents: [messageId], snapshotOnly: true});
-    if (!this.transport.send(Frame.create(FrameType.SUBSCRIBE, this.nextCorrelationId(), payload)))
-      throw new Error('Reaction refresh could not be sent');
+    if (this.selectedRefreshes.size>=32 || [...this.selectedRefreshes.values()].some(request=>
+        request.conversationId===conversationId && request.messageId===messageId))
+      throw new Error('Reaction refresh already pending or at capacity');
+    // Signed wire IDs reserve a separate namespace for selected receipts;
+    // even expired error responses cannot reach unrelated session listeners.
+    const cid=-this.nextCorrelationId();
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{
+        this.selectedRefreshes.delete(cid);
+        reject(new Error('Reaction refresh timed out'));
+      },this.config.ackTimeoutMs);
+      this.selectedRefreshes.set(cid,{conversationId,messageId,generation:this.authGeneration,
+        storage:this.activeStorage,resolve,reject,timer});
+      try {
+        if (!this.transport.send(Frame.create(FrameType.SUBSCRIBE,cid,payload)))
+          throw new Error('Reaction refresh could not be sent');
+      } catch {
+        clearTimeout(timer);
+        this.selectedRefreshes.delete(cid);
+        reject(new Error('Reaction refresh could not be sent'));
+      }
+    });
   }
 
   private resubscribeConversations(): void {
@@ -619,8 +646,57 @@ export class VibeClient {
     }
   }
 
+  private acceptReactionSnapshot(event: ConversationEventPayload,
+      body: ReturnType<typeof decodeReactionSnapshotBody>): 'complete' | 'unavailable' {
+    if (event.senderUserId !== '') throw new Error('Invalid reaction snapshot sender');
+    if (!body.complete) {
+      if (this.storage.markReactionSnapshotUnavailable(event.conversationId,body.messageId,event.seqNumber))
+        this.emit('reactionStateChanged',event.conversationId,body.messageId);
+      else if (!this.storage.hasReactionSnapshotAt(event.conversationId,body.messageId,event.seqNumber,false))
+        throw new Error('Stale reaction snapshot');
+      return 'unavailable';
+    }
+    const before=this.storage.getMessages(event.conversationId)
+      .find(row=>row.messageId===body.messageId)?.reactions ?? {};
+    if (!this.storage.applyReactionSnapshot(event.conversationId,body.messageId,event.seqNumber,body.actors)) {
+      if (this.storage.hasReactionSnapshotAt(event.conversationId,body.messageId,event.seqNumber,true,body.actors)) return 'complete';
+      throw new Error('Stale reaction snapshot');
+    }
+    const after=this.storage.getMessages(event.conversationId)
+      .find(row=>row.messageId===body.messageId)?.reactions ?? {};
+    for (const emoji of new Set([...Object.keys(before),...Object.keys(after)])) {
+      const previous=new Set(Object.prototype.hasOwnProperty.call(before,emoji)?before[emoji]:[]);
+      const current=new Set(Object.prototype.hasOwnProperty.call(after,emoji)?after[emoji]:[]);
+      for (const user of previous) if(!current.has(user))
+        this.emit('reaction',event.conversationId,body.messageId,emoji,user,false);
+      for (const user of current) if(!previous.has(user))
+        this.emit('reaction',event.conversationId,body.messageId,emoji,user,true);
+    }
+    this.emit('reactionStateChanged',event.conversationId,body.messageId);
+    return 'complete';
+  }
+
   private handleIncomingFrame(frame: Frame): void {
     const cid = frame.header.correlationId;
+    const refresh=this.selectedRefreshes.get(cid);
+    if (refresh) {
+      clearTimeout(refresh.timer);
+      this.selectedRefreshes.delete(cid);
+      try {
+        if (!this.authReady || !this.transport.isOpen() || refresh.generation!==this.authGeneration || refresh.storage!==this.activeStorage ||
+            frame.header.type!==FrameType.CONVERSATION_EVENT) throw new Error('Reaction refresh was not confirmed');
+        const event=decodeConversationEvent(frame.payload);
+        if (event.eventType!==EventType.REACTION_SNAPSHOT || event.conversationId!==refresh.conversationId)
+          throw new Error('Reaction refresh scope mismatch');
+        const body=decodeReactionSnapshotBody(event.payload);
+        if (body.messageId!==refresh.messageId) throw new Error('Reaction refresh parent mismatch');
+        refresh.resolve(this.acceptReactionSnapshot(event,body));
+      } catch(error) {refresh.reject(error instanceof Error?error:new Error('Invalid reaction refresh'));}
+      return;
+    }
+    // Late, duplicate or unsolicited correlated snapshots cannot mutate
+    // state in a different request/account. Normal delivery uses ID zero.
+    if (cid<0n || (cid!==0n && frame.header.type===FrameType.CONVERSATION_EVENT)) return;
     const pending = this.pendingRequests.get(cid);
     if (pending) {
       clearTimeout(pending.timer);
@@ -670,29 +746,8 @@ export class VibeClient {
 
           this.emit('message', event, content);
         } else if (event.eventType === EventType.REACTION_SNAPSHOT) {
-          let body: ReturnType<typeof decodeReactionSnapshotBody>;
-          try { body = decodeReactionSnapshotBody(event.payload); } catch { break; }
-          if (event.senderUserId !== '') break;
-          if (!body.complete) {
-            if (this.storage.markReactionSnapshotUnavailable(event.conversationId, body.messageId, event.seqNumber))
-              this.emit('reactionStateChanged',event.conversationId,body.messageId);
-            break;
-          }
-          const before = this.storage.getMessages(event.conversationId)
-            .find(row => row.messageId === body.messageId)?.reactions ?? {};
-          if (!this.storage.applyReactionSnapshot(event.conversationId, body.messageId,
-              event.seqNumber, body.actors)) break;
-          const after = this.storage.getMessages(event.conversationId)
-            .find(row => row.messageId === body.messageId)?.reactions ?? {};
-          for (const emoji of new Set([...Object.keys(before),...Object.keys(after)])) {
-            const previous = new Set(Object.prototype.hasOwnProperty.call(before,emoji) ? before[emoji] : []);
-            const current = new Set(Object.prototype.hasOwnProperty.call(after,emoji) ? after[emoji] : []);
-            for (const user of previous) if (!current.has(user))
-              this.emit('reaction',event.conversationId,body.messageId,emoji,user,false);
-            for (const user of current) if (!previous.has(user))
-              this.emit('reaction',event.conversationId,body.messageId,emoji,user,true);
-          }
-          this.emit('reactionStateChanged',event.conversationId,body.messageId);
+          try { this.acceptReactionSnapshot(event,decodeReactionSnapshotBody(event.payload)); }
+          catch { /* Invalid or stale snapshot does not mutate state. */ }
           // Never acknowledge unrelated messages or mutations at the watermark.
         } else if (event.eventType === EventType.REACTION_ADDED || event.eventType === EventType.REACTION_REMOVED) {
           let body: ReturnType<typeof decodeReactionBody>;
@@ -856,6 +911,11 @@ export class VibeClient {
       reject(err);
     }
     this.pendingRequests.clear();
+    for (const request of this.selectedRefreshes.values()) {
+      clearTimeout(request.timer);
+      request.reject(err);
+    }
+    this.selectedRefreshes.clear();
   }
 
   private ensureAuth(): void {
