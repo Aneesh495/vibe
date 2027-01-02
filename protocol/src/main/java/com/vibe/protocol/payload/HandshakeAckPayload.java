@@ -17,6 +17,7 @@ public record HandshakeAckPayload(
 
     public static final int CAP_SELECTED_REACTION_SNAPSHOT = 0x100;
     public static final int CAP_SELECTED_REACTION_RECEIPT = 0x200;
+    public static final int CAP_SELECTED_CONTENT_SNAPSHOT = 0x400;
 
     public HandshakeAckPayload(int serverVersion, int heartbeatIntervalMs, int maxFrameSize,
                                long serverEpochTimestamp, byte[] sessionSalt) {

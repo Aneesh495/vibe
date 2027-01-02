@@ -2,6 +2,8 @@ package com.vibe.domain.search;
 
 import com.vibe.domain.command.AddMemberCommand;
 import com.vibe.domain.command.CreateConversationCommand;
+import com.vibe.domain.command.EditMessageCommand;
+import com.vibe.domain.command.DeleteMessageCommand;
 import com.vibe.domain.command.RemoveMemberCommand;
 import com.vibe.domain.command.RegisterUserCommand;
 import com.vibe.domain.command.SendMessageCommand;
@@ -184,5 +186,41 @@ class ConversationSearchIndexTest {
         assertThat(stateMachine.getConversation(conv).getMember("charlie").lastDeliveredSeq()).isEqualTo(3);
         assertThat(stateMachine.searchIndex().search(SearchQuery.of("charlie", "visibleafterjoin"),
                 stateMachine).matches()).hasSize(1);
+    }
+
+    @Test
+    void selectedContentSnapshotUsesKnownParentVisibilityAndDurableMutation() throws Exception {
+        UUID conv = restrictedConversation();
+        var messages = stateMachine.getMessages(conv, 1, 10);
+        UUID old = messages.get(0).messageId(), current = messages.get(1).messageId();
+        assertThat(stateMachine.contentSnapshot(conv, "charlie", current)).isEmpty();
+        assertThat(stateMachine.apply(new EditMessageCommand(UUID.randomUUID(), 500L,
+                "alice", "device1", "edit-old", old, conv, "changedold")).assignedSeq()).isEqualTo(4);
+        assertThat(stateMachine.apply(new EditMessageCommand(UUID.randomUUID(), 400L,
+                "alice", "device1", "edit-current", current, conv, "changednew")).assignedSeq()).isEqualTo(5);
+        assertThat(stateMachine.contentSnapshot(conv, "charlie", old)).isEmpty();
+        var selected = stateMachine.contentSnapshot(conv, "charlie", current).orElseThrow();
+        assertThat(selected.sendSeq()).isEqualTo(3);
+        assertThat(selected.mutationSeq()).isEqualTo(5);
+        assertThat(selected.watermark()).isEqualTo(5);
+        assertThat(selected.content()).isEqualTo("changednew");
+        assertThat(stateMachine.contentSnapshot(UUID.randomUUID(), "charlie", current)).isEmpty();
+        assertThat(stateMachine.contentSnapshot(conv, "not-a-member", current)).isEmpty();
+
+        assertThat(stateMachine.apply(new DeleteMessageCommand(UUID.randomUUID(), 300L,
+                "alice", "device1", "delete-current", current, conv)).assignedSeq()).isEqualTo(6);
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(
+                com.vibe.domain.state.SnapshotCodec.serialize(stateMachine)));
+        var tombstone = restored.contentSnapshot(conv, "charlie", current).orElseThrow();
+        assertThat(tombstone.sendSeq()).isEqualTo(3);
+        assertThat(tombstone.mutationSeq()).isEqualTo(6);
+        assertThat(tombstone.deleted()).isTrue();
+        assertThat(tombstone.content()).isEmpty();
+        assertThat(tombstone.mutationActorUserId()).isEqualTo("alice");
+        assertThat(selected.content()).isEqualTo("changednew");
+        assertThat(restored.contentSnapshot(conv, "charlie", old)).isEmpty();
+        restored.socialGraph().blockUser("charlie", "alice");
+        assertThat(restored.contentSnapshot(conv, "charlie", current)).isEmpty();
     }
 }

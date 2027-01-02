@@ -60,6 +60,7 @@ public final class NioConnection implements TransportConnection {
     private volatile String userId;
     private volatile String deviceId;
     private volatile String username;
+    private volatile int negotiatedCapabilities;
 
     public NioConnection(
             SocketChannel channel,
@@ -123,6 +124,16 @@ public final class NioConnection implements TransportConnection {
 
     public void setDeviceId(String deviceId) {
         this.deviceId = deviceId;
+    }
+
+    @Override
+    public int negotiatedCapabilities() {
+        return negotiatedCapabilities;
+    }
+
+    @Override
+    public void setNegotiatedCapabilities(int capabilities) {
+        negotiatedCapabilities = capabilities;
     }
 
     public String username() {

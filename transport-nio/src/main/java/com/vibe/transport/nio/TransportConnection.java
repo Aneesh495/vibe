@@ -27,6 +27,10 @@ public interface TransportConnection {
 
     void setDeviceId(String deviceId);
 
+    default int negotiatedCapabilities() { return 0; }
+
+    default void setNegotiatedCapabilities(int capabilities) { }
+
     String username();
 
     void setUsername(String username);

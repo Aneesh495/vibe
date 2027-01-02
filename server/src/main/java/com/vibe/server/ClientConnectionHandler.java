@@ -88,6 +88,7 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
                 case TOKEN_REFRESH -> handleTokenRefresh(conn, frame);
                 case COMMAND -> handleCommand(conn, frame);
                 case SUBSCRIBE -> handleSubscribe(conn, frame);
+                case CONTENT_SNAPSHOT_REQUEST -> handleContentSnapshot(conn, frame);
                 case ACKNOWLEDGE -> handleAcknowledge(conn, frame);
                 case RESUME -> handleResume(conn, frame);
                 case HEARTBEAT -> handleHeartbeat(conn, frame);
@@ -118,9 +119,11 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
                 System.currentTimeMillis(),
                 sessionSalt,
                 payload.capabilities() & (HandshakeAckPayload.CAP_SELECTED_REACTION_SNAPSHOT |
-                         HandshakeAckPayload.CAP_SELECTED_REACTION_RECEIPT)
+                         HandshakeAckPayload.CAP_SELECTED_REACTION_RECEIPT |
+                         HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT)
         );
 
+        conn.setNegotiatedCapabilities(ack.grantedCapabilities());
         conn.send(Frame.create(FrameType.HANDSHAKE_ACK, frame.correlationId(), ack.encode()));
     }
 
@@ -258,6 +261,36 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
         } else if (payload.limit() > 0) {
             deliveryEngine.replayConversation(payload.conversationId(), payload.lastKnownSeq() + 1, payload.limit(), session, payload.reactionParents());
         }
+    }
+
+
+    private void handleContentSnapshot(TransportConnection conn, Frame frame) {
+        if (conn.userId() == null) {
+            sendError(conn, frame.correlationId(), ErrorCode.AUTH_FORBIDDEN, "Not authenticated");
+            return;
+        }
+        if ((conn.negotiatedCapabilities() & HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT) == 0) {
+            sendError(conn, frame.correlationId(), ErrorCode.PROTOCOL_INVALID_STATE, "Content snapshots not negotiated");
+            return;
+        }
+        ContentSnapshotRequestPayload request = ContentSnapshotRequestPayload.decode(frame.payload().duplicate());
+        UserSession session = deliveryEngine.sessionRegistry().getSessionByConnectionId(conn.connectionId());
+        if (session == null || !session.userId().equals(conn.userId())) {
+            sendError(conn, frame.correlationId(), ErrorCode.AUTH_FORBIDDEN, "No active session");
+            return;
+        }
+        var state = durabilityAdapter.stateMachine();
+        var selected = state.contentSnapshot(request.conversationId(), session.userId(), request.messageId());
+        if (selected.isEmpty()) {
+            sendError(conn, frame.correlationId(), ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Content snapshot unavailable");
+            return;
+        }
+        var row = selected.get();
+        var response = new ContentSnapshotPayload(row.conversationId(), row.messageId(), row.sendSeq(),
+                row.mutationSeq(), row.watermark(), row.senderUserId(), row.mutationActorUserId(),
+                row.replyToMessageId(), row.editedAt(), row.deleted(), row.content());
+        // Correlated query response, not an event replay; never advance the session cursor.
+        conn.send(Frame.create(FrameType.CONTENT_SNAPSHOT_RESULT, frame.correlationId(), response.encode()));
     }
 
     private void handleAcknowledge(TransportConnection conn, Frame frame) {

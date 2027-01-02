@@ -18,7 +18,9 @@ public enum FrameType {
     HEARTBEAT((byte) 0x0C),
     ATTACHMENT_CHUNK((byte) 0x0D),
     CANCEL((byte) 0x0E),
-    ERROR((byte) 0x0F);
+    ERROR((byte) 0x0F),
+    CONTENT_SNAPSHOT_REQUEST((byte) 0x10),
+    CONTENT_SNAPSHOT_RESULT((byte) 0x11);
 
     private final byte code;
 

@@ -38,3 +38,23 @@ the policy retain the original default ALL behavior because no historical
 policy is recoverable from those bytes. This is the search authority
 boundary and a prerequisite for selected content reconciliation, not a
 claim that all old delivery paths implement FROM_JOIN.
+
+## Selected content query
+
+A negotiated capability (0x400) enables CONTENT_SNAPSHOT_REQUEST (0x10)
+with exactly two UUIDs: conversation and known message. The server uses
+the authenticated session and current history policy, refuses blocked,
+foreign, unversioned or oversize parents, and returns a correlated
+CONTENT_SNAPSHOT_RESULT (0x11) with original send identity, latest
+mutation sequence and actor, conversation high-water mark, reply parent,
+timestamp, explicit deletion flag and content. Tombstones carry empty
+content; absent snapshots return a generic unavailable error. The
+response is bounded to 64 KiB and strings use strict UTF-8. Neither
+snapshot metadata nor the correlation ID advances delivery/ACK state.
+A request is one parent; callers may issue bounded batches separately.
+
+Native tests cover restored history authorization, immutable previously
+captured snapshots and real loopback selection after an old message has
+been edited/deleted, including malformed and unnegotiated requests. This
+adds the server-side protocol only; existing clients neither negotiate
+nor apply this response yet.

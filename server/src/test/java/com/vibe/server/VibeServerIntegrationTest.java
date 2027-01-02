@@ -1,10 +1,13 @@
 package com.vibe.server;
 
 import com.vibe.domain.command.CreateConversationCommand;
+import com.vibe.domain.command.EditMessageCommand;
+import com.vibe.domain.command.DeleteMessageCommand;
 import com.vibe.domain.command.RegisterUserCommand;
 import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
 import com.vibe.domain.entity.User;
+import com.vibe.protocol.ErrorCode;
 import com.vibe.protocol.Frame;
 import com.vibe.protocol.FrameType;
 import com.vibe.protocol.payload.*;
@@ -230,5 +233,123 @@ class VibeServerIntegrationTest {
         User alice = server.stateMachine().getUserByUsername("alice");
         assertThat(alice).isNotNull();
         assertThat(alice.bio()).isEqualTo("Hello world");
+    }
+
+    @Test
+    void selectedContentSnapshotReconcilesKnownParentWithoutAdvancingCursor() throws Exception {
+        String user = "snapshot-user";
+        server.durabilityAdapter().executeCommand(new RegisterUserCommand(UUID.randomUUID(), 10L,
+                user, "dev", "register-snapshot", "snapshot",
+                com.vibe.domain.auth.PasswordHasher.hashPassword("secret123"), "Snapshot", "", ""),
+                true).get(5, TimeUnit.SECONDS);
+        UUID conv = UUID.randomUUID(), parent = UUID.randomUUID();
+        assertThat(server.durabilityAdapter().executeCommand(new CreateConversationCommand(UUID.randomUUID(),
+                11L, user, "dev", "snapshot-create", conv, ConversationType.GROUP,
+                "Snapshot group", List.of(user)), true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(UUID.randomUUID(),
+                12L, user, "dev", "snapshot-send", parent, conv, "Original", null),
+                true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(1);
+
+        NioClientTransport transport = new NioClientTransport();
+        transport.start();
+        try {
+            BlockingQueue<Frame> initial = new LinkedBlockingQueue<>();
+            NioConnection first = snapshotClient(transport, initial, "snapshot-old",
+                    HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT);
+            first.send(Frame.create(FrameType.SUBSCRIBE, 201L, new SubscribePayload(conv, 0L, 10).encode()));
+            Frame original = initial.poll(5, TimeUnit.SECONDS);
+            assertThat(original).isNotNull();
+            assertThat(original.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+            assertThat(ConversationEventPayload.decode(original.payload().duplicate()).seqNumber()).isEqualTo(1);
+            first.close();
+
+            assertThat(server.durabilityAdapter().executeCommand(new EditMessageCommand(UUID.randomUUID(),
+                    9L, user, "dev", "snapshot-edit", parent, conv, "Edited"),
+                    true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(2);
+
+            BlockingQueue<Frame> frames = new LinkedBlockingQueue<>();
+            NioConnection second = snapshotClient(transport, frames, "snapshot-new",
+                    HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT);
+            var session = server.deliveryEngine().sessionRegistry().getSessionsForUser(user).stream()
+                    .filter(item -> item.deviceId().equals("snapshot-new")).findFirst().orElseThrow();
+            assertThat(session.getCursor(conv)).isZero();
+            second.send(Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST, 202L,
+                    new ContentSnapshotRequestPayload(conv, parent).encode()));
+            Frame answer = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(answer).isNotNull();
+            assertThat(answer.type()).isEqualTo(FrameType.CONTENT_SNAPSHOT_RESULT);
+            assertThat(answer.correlationId()).isEqualTo(202L);
+            var edited = ContentSnapshotPayload.decode(answer.payload().duplicate());
+            assertThat(edited.conversationId()).isEqualTo(conv);
+            assertThat(edited.messageId()).isEqualTo(parent);
+            assertThat(edited.sendSeq()).isEqualTo(1);
+            assertThat(edited.mutationSeq()).isEqualTo(2);
+            assertThat(edited.content()).isEqualTo("Edited");
+            assertThat(edited.deleted()).isFalse();
+            assertThat(session.getCursor(conv)).isZero();
+
+            assertThat(server.durabilityAdapter().executeCommand(new DeleteMessageCommand(UUID.randomUUID(),
+                    8L, user, "dev", "snapshot-delete", parent, conv),
+                    true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(3);
+            second.send(Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST, 203L,
+                    new ContentSnapshotRequestPayload(conv, parent).encode()));
+            Frame deletion = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(deletion).isNotNull();
+            assertThat(deletion.type()).isEqualTo(FrameType.CONTENT_SNAPSHOT_RESULT);
+            var tombstone = ContentSnapshotPayload.decode(deletion.payload().duplicate());
+            assertThat(tombstone.sendSeq()).isEqualTo(1);
+            assertThat(tombstone.mutationSeq()).isEqualTo(3);
+            assertThat(tombstone.deleted()).isTrue();
+            assertThat(tombstone.content()).isEmpty();
+            assertThat(session.getCursor(conv)).isZero();
+
+            second.send(Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST, 204L,
+                    new ContentSnapshotRequestPayload(UUID.randomUUID(), parent).encode()));
+            Frame unavailable = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(unavailable).isNotNull();
+            assertThat(unavailable.type()).isEqualTo(FrameType.ERROR);
+            assertThat(ErrorPayload.decode(unavailable.payload().duplicate()).resolveErrorCode())
+                    .isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND);
+            second.send(Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST, 205L, ByteBuffer.allocate(31)));
+            Frame malformed = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(malformed).isNotNull();
+            assertThat(malformed.type()).isEqualTo(FrameType.ERROR);
+            assertThat(ErrorPayload.decode(malformed.payload().duplicate()).resolveErrorCode())
+                    .isEqualTo(ErrorCode.PROTOCOL_DECODING_FAILURE);
+            second.close();
+
+            BlockingQueue<Frame> legacy = new LinkedBlockingQueue<>();
+            NioConnection noCapability = snapshotClient(transport, legacy, "snapshot-legacy", 0);
+            noCapability.send(Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST, 206L,
+                    new ContentSnapshotRequestPayload(conv, parent).encode()));
+            Frame denied = legacy.poll(5, TimeUnit.SECONDS);
+            assertThat(denied).isNotNull();
+            assertThat(denied.type()).isEqualTo(FrameType.ERROR);
+            assertThat(ErrorPayload.decode(denied.payload().duplicate()).resolveErrorCode())
+                    .isEqualTo(ErrorCode.PROTOCOL_INVALID_STATE);
+            noCapability.close();
+        } finally {
+            transport.close();
+        }
+    }
+
+    private NioConnection snapshotClient(NioClientTransport transport, BlockingQueue<Frame> frames,
+                                         String device, int capabilities) throws Exception {
+        NioConnection conn = transport.connect("127.0.0.1", tcpPort, (c, frame) ->
+                frames.offer(frame)).get(5, TimeUnit.SECONDS);
+        conn.send(Frame.create(FrameType.HANDSHAKE, 101L,
+                new HandshakePayload(1, "snapshot-test", device, capabilities).encode()));
+        Frame ack = frames.poll(5, TimeUnit.SECONDS);
+        assertThat(ack).isNotNull();
+        assertThat(ack.type()).isEqualTo(FrameType.HANDSHAKE_ACK);
+        assertThat(HandshakeAckPayload.decode(ack.payload().duplicate()).grantedCapabilities())
+                .isEqualTo(capabilities);
+        conn.send(Frame.create(FrameType.AUTHENTICATE, 102L,
+                AuthenticatePayload.withPassword("snapshot", "secret123", device).encode()));
+        Frame auth = frames.poll(5, TimeUnit.SECONDS);
+        assertThat(auth).isNotNull();
+        assertThat(auth.type()).isEqualTo(FrameType.AUTH_RESULT);
+        assertThat(AuthResultPayload.decode(auth.payload().duplicate()).isSuccess()).isTrue();
+        return conn;
     }
 }

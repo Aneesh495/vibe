@@ -29,6 +29,7 @@ public final class WsConnection implements TransportConnection {
     private volatile String userId;
     private volatile String deviceId;
     private volatile String username;
+    private volatile int negotiatedCapabilities;
 
     public WsConnection(ChannelHandlerContext ctx) {
         this.ctx = Objects.requireNonNull(ctx);
@@ -93,6 +94,16 @@ public final class WsConnection implements TransportConnection {
     @Override
     public void setDeviceId(String deviceId) {
         this.deviceId = deviceId;
+    }
+
+    @Override
+    public int negotiatedCapabilities() {
+        return negotiatedCapabilities;
+    }
+
+    @Override
+    public void setNegotiatedCapabilities(int capabilities) {
+        negotiatedCapabilities = capabilities;
     }
 
     @Override
