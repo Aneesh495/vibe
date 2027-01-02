@@ -422,7 +422,105 @@ class DeliveryEngineTest {
         assertThat(recovered.watermark()).isGreaterThan(watermark);
     }
 
-    private record ReplayFixture(UUID conv, UUID hidden, UUID visible, UUID blocked, long visibleSeq) {}
+
+    @Test
+    void delayedMessageAndMutationFanoutCannotCrossHistoryEpoch() throws Exception {
+        var f = restrictedReplayFixture();
+        // The lane can run after new membership or block state has committed.
+        // Use the actual committed parent identities and mutation commands.
+        var peer = new MockTransportConnection();
+        var session = new UserSession("bob", "dev", peer);
+        engine.sessionRegistry().registerSession(session);
+        for (var event : List.of(f.hiddenEvent(), f.visibleEvent(), f.blockedEvent())) {
+            engine.dispatchDomainEvent(event);
+        }
+        var hiddenEdit = stateMachine.apply(new com.vibe.domain.command.EditMessageCommand(
+                UUID.randomUUID(), 8L, "alice", "dev", "hidden-edit", f.hidden(), f.conv(), "changed"));
+        assertThat(hiddenEdit.isSuccess()).isTrue();
+        engine.dispatchDomainEvent(hiddenEdit.event());
+        var hiddenReaction = stateMachine.apply(new AddReactionCommand(UUID.randomUUID(), 9L,
+                "alice", "dev", "hidden-react", f.hidden(), f.conv(), "x"));
+        assertThat(hiddenReaction.isSuccess()).isTrue();
+        engine.dispatchDomainEvent(hiddenReaction.event());
+        var hiddenRemoved = stateMachine.apply(new RemoveReactionCommand(UUID.randomUUID(), 10L,
+                "alice", "dev", "hidden-unreact", f.hidden(), f.conv(), "x"));
+        assertThat(hiddenRemoved.isSuccess()).isTrue();
+        engine.dispatchDomainEvent(hiddenRemoved.event());
+        var hiddenDelete = stateMachine.apply(new com.vibe.domain.command.DeleteMessageCommand(
+                UUID.randomUUID(), 11L, "alice", "dev", "hidden-delete", f.hidden(), f.conv()));
+        assertThat(hiddenDelete.isSuccess()).isTrue();
+        engine.dispatchDomainEvent(hiddenDelete.event());
+        var visibleEdit = stateMachine.apply(new com.vibe.domain.command.EditMessageCommand(
+                UUID.randomUUID(), 12L, "alice", "dev", "visible-edit", f.visible(), f.conv(), "changed"));
+        assertThat(visibleEdit.isSuccess()).isTrue();
+        engine.dispatchDomainEvent(visibleEdit.event());
+        var visibleReaction = stateMachine.apply(new AddReactionCommand(UUID.randomUUID(), 13L,
+                "alice", "dev", "visible-react", f.visible(), f.conv(), "x"));
+        assertThat(visibleReaction.isSuccess()).isTrue();
+        engine.dispatchDomainEvent(visibleReaction.event());
+        var visibleDelete = stateMachine.apply(new com.vibe.domain.command.DeleteMessageCommand(
+                UUID.randomUUID(), 14L, "alice", "dev", "visible-delete", f.visible(), f.conv()));
+        assertThat(visibleDelete.isSuccess()).isTrue();
+        engine.dispatchDomainEvent(visibleDelete.event());
+        CountDownLatch drained = new CountDownLatch(1);
+        engine.lanePool().getLane(f.conv()).execute(drained::countDown);
+        assertThat(drained.await(3, TimeUnit.SECONDS)).isTrue();
+
+        var received = peer.allFrames().stream()
+                .map(x -> ConversationEventPayload.decode(x.payload().duplicate())).toList();
+        assertThat(received).extracting(ConversationEventPayload::seqNumber)
+                .containsExactly(f.visibleSeq(), visibleEdit.assignedSeq(),
+                        visibleReaction.assignedSeq(), visibleDelete.assignedSeq());
+        assertThat(session.getCursor(f.conv())).isEqualTo(visibleDelete.assignedSeq());
+    }
+
+    @Test
+    void refusedDurableReplayStopsBeforeNextSendAndKeepsAdmittedCursor() throws Exception {
+        var f = restrictedReplayFixture();
+        for (int i = 0; i < 2; i++) {
+            assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 8L+i,
+                    "alice", "dev", "later-"+i, UUID.randomUUID(), f.conv(), "later", null))
+                    .isSuccess()).isTrue();
+        }
+        var peer = new MockTransportConnection() {
+            private int attempts;
+            @Override public boolean send(Frame frame) {
+                if (frame.type() == FrameType.CONVERSATION_EVENT && ++attempts == 2) return false;
+                return super.send(frame);
+            }
+        };
+        var session = new UserSession("bob", "dev", peer);
+        engine.replayConversation(f.conv(), 1L, 100, session);
+        assertThat(peer.allFrames()).hasSize(1);
+        assertThat(session.getCursor(f.conv())).isEqualTo(f.visibleSeq());
+        assertThat(session.isConnected()).isFalse();
+    }
+
+    @Test
+    void refusedLiveFrameTerminatesSessionWithoutAdvancingCursor() throws Exception {
+        var f = restrictedReplayFixture();
+        var peer = new MockTransportConnection() {
+            @Override public boolean send(Frame frame) {
+                return frame.type() != FrameType.CONVERSATION_EVENT && super.send(frame);
+            }
+        };
+        var session = new UserSession("bob", "live", peer);
+        engine.sessionRegistry().registerSession(session);
+        var result = stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 9L,
+                "alice", "dev", "next", UUID.randomUUID(), f.conv(), "next", null));
+        assertThat(result.isSuccess()).isTrue();
+        engine.dispatchDomainEvent(result.event());
+        CountDownLatch drained = new CountDownLatch(1);
+        engine.lanePool().getLane(f.conv()).execute(drained::countDown);
+        assertThat(drained.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(session.getCursor(f.conv())).isZero();
+        assertThat(session.isConnected()).isFalse();
+    }
+
+    private record ReplayFixture(UUID conv, UUID hidden, UUID visible, UUID blocked, long visibleSeq,
+                                 com.vibe.domain.event.DomainEvent hiddenEvent,
+                                 com.vibe.domain.event.DomainEvent visibleEvent,
+                                 com.vibe.domain.event.DomainEvent blockedEvent) {}
 
     private ReplayFixture restrictedReplayFixture() {
         UUID conv = UUID.randomUUID();
@@ -436,20 +534,23 @@ class DeliveryEngineTest {
                 List.of("alice", "carol"))).isSuccess()).isTrue();
         stateMachine.getConversation(conv).setHistoryVisibility(
                 com.vibe.domain.entity.HistoryVisibility.FROM_JOIN);
-        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 3L,
-                "alice", "dev", "before", hidden, conv, "before join", null)).isSuccess()).isTrue();
+        var before = stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 3L,
+                "alice", "dev", "before", hidden, conv, "before join", null));
+        assertThat(before.isSuccess()).isTrue();
         assertThat(stateMachine.apply(new com.vibe.domain.command.AddMemberCommand(UUID.randomUUID(), 4L,
                 "alice", "dev", "join", conv, "bob",
                 com.vibe.domain.entity.MemberRole.MEMBER)).isSuccess()).isTrue();
         var recent = stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 5L,
                 "alice", "dev", "after", visible, conv, "after join", null));
         assertThat(recent.isSuccess()).isTrue();
-        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 6L,
-                "carol", "dev", "blocked", blocked, conv, "blocked sender", null)).isSuccess()).isTrue();
+        var blockedSend = stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 6L,
+                "carol", "dev", "blocked", blocked, conv, "blocked sender", null));
+        assertThat(blockedSend.isSuccess()).isTrue();
         assertThat(stateMachine.apply(new com.vibe.domain.command.BlockUserCommand(UUID.randomUUID(), 7L,
                 "bob", "dev", "block", "carol")).isSuccess()).isTrue();
 
-        return new ReplayFixture(conv, hidden, visible, blocked, recent.assignedSeq());
+        return new ReplayFixture(conv, hidden, visible, blocked, recent.assignedSeq(),
+                before.event(), recent.event(), blockedSend.event());
     }
 
     @Test

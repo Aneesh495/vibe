@@ -88,11 +88,16 @@ public final class DeliveryEngine implements Closeable {
                 // Convert domain event into wire frame once for all recipients
                 Frame wireFrame = toWireFrame(event);
 
-                for (ConversationMember member : conversation.members().values()) {
-                    List<UserSession> sessions = sessionRegistry.getSessionsForUser(member.userId());
+                for (String userId : stateMachine.deliveryRecipients(event)) {
+                    List<UserSession> sessions = sessionRegistry.getSessionsForUser(userId);
                     for (UserSession session : sessions) {
-                        session.tryEnqueue(wireFrame, true, metrics);
-                        session.updateCursor(conversationId, event.seqNumber());
+                        if (session.tryEnqueue(wireFrame, true, metrics)) {
+                            session.updateCursor(conversationId, event.seqNumber());
+                        } else {
+                            // A rejected durable frame must not be followed by
+                            // a higher admitted cursor on this connection.
+                            session.close();
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -177,7 +182,10 @@ public final class DeliveryEngine implements Closeable {
                     msg.replyToMessageId()
             );
             Frame frame = toWireFrame(event);
-            session.tryEnqueue(frame, true, metrics);
+            if (!session.tryEnqueue(frame, true, metrics)) {
+                session.close();
+                return;
+            }
             session.updateCursor(conversationId, msg.seq());
         }
         if (knownReactionParents != null) {
