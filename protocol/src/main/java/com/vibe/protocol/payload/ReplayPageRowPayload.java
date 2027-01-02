@@ -82,7 +82,8 @@ public record ReplayPageRowPayload(ConversationEventPayload send,
                     || !mutation.messageId().equals(messageId) || mutation.sendSeq() != event.seqNumber()
                     || !mutation.senderUserId().equals(event.senderUserId())
                     || !Objects.equals(mutation.replyToMessageId(), reply)
-                    || (!mutation.deleted() && !mutation.content().equals(content)))) {
+                    || (!mutation.deleted() && !mutation.mutationActorUserId().equals(event.senderUserId()))
+                    || !content.equals(mutation.deleted() ? "[Message deleted]" : mutation.content()))) {
                 throw new IllegalArgumentException("Replay mutation does not match send");
             }
         } catch (BufferUnderflowException e) {

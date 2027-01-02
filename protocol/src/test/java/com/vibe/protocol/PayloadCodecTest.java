@@ -296,5 +296,11 @@ class PayloadCodecTest {
         var mismatched = new ContentSnapshotPayload(conv,new UUID(99,0),7,11,12,"alice","alice",reply,13,false,"Edited");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ReplayPageRowPayload(send,mismatched,digest))
                 .isInstanceOf(IllegalArgumentException.class);
+        var forgedEdit = new ContentSnapshotPayload(conv,message,7,11,12,"alice","bob",reply,13,false,"Edited");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ReplayPageRowPayload(send,forgedEdit,digest))
+                .isInstanceOf(IllegalArgumentException.class);
+        var forgedDeletion = new ContentSnapshotPayload(conv,message,7,11,12,"alice","bob",reply,13,true,"");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ReplayPageRowPayload(send,forgedDeletion,digest))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }
