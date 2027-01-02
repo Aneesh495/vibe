@@ -330,8 +330,15 @@ public final class DomainStateMachine {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_USER_BLOCKED, "Cannot add blocked user");
         }
 
-        conv.addMember(ConversationMember.of(cmd.targetUserId(), cmd.role()));
         long newSeq = conv.nextSeq();
+        ConversationMember existing = conv.getMember(cmd.targetUserId());
+        if (existing == null) {
+            conv.addMember(new ConversationMember(cmd.targetUserId(), cmd.role(),
+                    cmd.timestamp(), 0L, 0L, newSeq));
+        } else {
+            // Updating an active member's role does not establish a new join.
+            existing.setRole(cmd.role());
+        }
 
         MemberJoinedEvent event = new MemberJoinedEvent(
                 UUID.randomUUID(), conv.conversationId(), newSeq, cmd.callerUserId(),
@@ -739,10 +746,14 @@ public final class DomainStateMachine {
                 Conversation conv = new Conversation(
                         c.conversationId(), c.type(), c.name(), c.createdAt(), c.creatorUserId(), c.currentSeq()
                 );
+                if (c.historyVisibility() != null) {
+                    conv.setHistoryVisibility(c.historyVisibility());
+                }
                 if (c.members() != null) {
                     for (Conversation.MemberSnapshot m : c.members()) {
                         conv.addMember(new ConversationMember(
-                                m.userId(), m.role(), m.joinedAt(), m.lastDeliveredSeq(), m.lastReadSeq()
+                                m.userId(), m.role(), m.joinedAt(), m.lastDeliveredSeq(), m.lastReadSeq(),
+                                m.joinedSeq() == null ? ConversationMember.UNKNOWN_JOIN_SEQ : m.joinedSeq()
                         ));
                     }
                 }

@@ -7,6 +7,8 @@ import java.util.Objects;
  */
 public final class ConversationMember {
 
+    public static final long UNKNOWN_JOIN_SEQ = -1L;
+
     private final String userId;
     private MemberRole role;
     private final long joinedAt;

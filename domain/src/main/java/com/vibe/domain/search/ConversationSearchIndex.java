@@ -1,8 +1,6 @@
 package com.vibe.domain.search;
 
 import com.vibe.domain.entity.Conversation;
-import com.vibe.domain.entity.ConversationMember;
-import com.vibe.domain.entity.HistoryVisibility;
 import com.vibe.domain.entity.Message;
 import com.vibe.domain.state.DomainStateMachine;
 import org.slf4j.Logger;
@@ -165,11 +163,8 @@ public final class ConversationSearchIndex {
             }
 
             // 4. Historical visibility check
-            if (conv.historyVisibility() == HistoryVisibility.FROM_JOIN) {
-                ConversationMember member = conv.getMember(query.queryingUserId());
-                if (member != null && entry.seq() < member.joinedSeq()) {
-                    continue;
-                }
+            if (!conv.canAccessHistory(query.queryingUserId(), entry.seq())) {
+                continue;
             }
 
             // Freshness tracking

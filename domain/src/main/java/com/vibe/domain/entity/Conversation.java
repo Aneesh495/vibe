@@ -112,6 +112,12 @@ public final class Conversation {
         return members.containsKey(userId);
     }
 
+    public boolean canAccessHistory(String userId, long messageSeq) {
+        ConversationMember member = members.get(userId);
+        return member != null && (historyVisibility == HistoryVisibility.ALL ||
+                (member.joinedSeq() >= 0 && messageSeq >= member.joinedSeq()));
+    }
+
     public ConversationMember getMember(String userId) {
         return members.get(userId);
     }
@@ -127,9 +133,10 @@ public final class Conversation {
     public ConversationSnapshot toSnapshot() {
         List<MemberSnapshot> memberSnapshots = new ArrayList<>();
         members.values().forEach(m -> memberSnapshots.add(
-                new MemberSnapshot(m.userId(), m.role(), m.joinedAt(), m.lastDeliveredSeq(), m.lastReadSeq())
+                new MemberSnapshot(m.userId(), m.role(), m.joinedAt(), m.lastDeliveredSeq(), m.lastReadSeq(),
+                        m.joinedSeq())
         ));
-        return new ConversationSnapshot(conversationId, type, name, createdAt, creatorUserId, currentSeq, memberSnapshots);
+        return new ConversationSnapshot(conversationId, type, name, createdAt, creatorUserId, currentSeq, memberSnapshots, historyVisibility);
     }
 
     public record MemberSnapshot(
@@ -137,8 +144,13 @@ public final class Conversation {
             MemberRole role,
             long joinedAt,
             long lastDeliveredSeq,
-            long lastReadSeq
+            long lastReadSeq,
+            Long joinedSeq
     ) {
+        public MemberSnapshot(String userId, MemberRole role, long joinedAt,
+                              long lastDeliveredSeq, long lastReadSeq) {
+            this(userId, role, joinedAt, lastDeliveredSeq, lastReadSeq, null);
+        }
     }
 
     public record ConversationSnapshot(
@@ -148,7 +160,13 @@ public final class Conversation {
             long createdAt,
             String creatorUserId,
             long currentSeq,
-            List<MemberSnapshot> members
+            List<MemberSnapshot> members,
+            HistoryVisibility historyVisibility
     ) {
+        public ConversationSnapshot(UUID conversationId, ConversationType type, String name,
+                                    long createdAt, String creatorUserId, long currentSeq,
+                                    List<MemberSnapshot> members) {
+            this(conversationId, type, name, createdAt, creatorUserId, currentSeq, members, null);
+        }
     }
 }
