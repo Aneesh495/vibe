@@ -85,6 +85,8 @@ Every frame consists of a fixed 24-byte header followed by a variable-length pay
 | `0x0D` | `ATTACHMENT_CHUNK`| Client $\leftrightarrow$ Server | Chunked byte streaming for file attachments. |
 | `0x0E` | `CANCEL` | Client $\leftrightarrow$ Server | Cancellation of in-flight command or ongoing attachment stream. |
 | `0x0F` | `ERROR` | Client $\leftrightarrow$ Server | Explicit typed protocol, authorization, durability, or business error. |
+| `0x10` | `CONTENT_SNAPSHOT_REQUEST` | Client → Server | Query one previously known message. |
+| `0x11` | `CONTENT_SNAPSHOT_RESULT` | Server → Client | Correlated current mutation state, not event replay. |
 
 ---
 
@@ -291,4 +293,42 @@ The receipt-aware SDK uses negative signed correlation IDs for the dedicated req
 
 ### Live message mutations
 
-MESSAGE_EDITED contains the target UUID and exact length-prefixed replacement text. MESSAGE_DELETED contains only the target UUID. The server requires current membership, author-only editing and author/owner deletion; a deleted message cannot emit another fresh mutation or accept fresh replies/reactions. Original durable receipts retain existing idempotent replay semantics. The live browser SDK applies mutations to known committed parents by monotonic mutation sequence, preserves the immutable send sequence, validates edit author and trusts authenticated server deletion authority. Duplicate/older events cannot restore content; deleted messages clear attachment and actor display state, and unknown, malformed or conflicting events do not advance delivery acknowledgments. Existing reply quotes reflect the edited content or tombstone. This covers live known-parent events only; versioned reconciliation of cached message content across missed/offline mutations remains a separate capability.
+MESSAGE_EDITED contains the target UUID and exact length-prefixed replacement text. MESSAGE_DELETED contains only the target UUID. The server requires current membership, author-only editing and author/owner deletion; a deleted message cannot emit another fresh mutation or accept fresh replies/reactions. Original durable receipts retain existing idempotent replay semantics. The live browser SDK applies mutations to known committed parents by monotonic mutation sequence, preserves the immutable send sequence, validates edit author and trusts authenticated server deletion authority. Duplicate/older events cannot restore content; deleted messages clear attachment and actor display state, and unknown, malformed or conflicting events do not advance delivery acknowledgments. Existing reply quotes reflect the edited content or tombstone. Live events remain separate from selected reconciliation below.
+
+
+### Selected message content reconciliation
+
+Capability 0x400 grants an authenticated selected-content query. Request
+body (0x10) consists of exactly 32 bytes: conversation UUID, then known
+message UUID. The server checks current membership, history visibility,
+blocking policy and a committed mutation for that parent. Missing or
+unavailable state returns a correlated DOMAIN_MESSAGE_NOT_FOUND, with
+no distinction revealing whether a foreign message exists.
+
+The response (0x11) is at most 65536 bytes and uses network byte order:
+
+```
+conversation UUID | message UUID
+sendSeq i64 | mutationSeq i64 | watermark i64 | editedAt i64
+sender user ID short UTF-8 | mutation actor user ID short UTF-8
+reply-present u8 | [reply UUID] | deleted u8 | content short UTF-8
+```
+
+Each short string has an unsigned 16-bit byte length. Flags must be 0
+or 1, identities nonblank, sendSeq positive, mutationSeq greater than
+sendSeq and no larger than the watermark. A tombstone has empty text.
+Truncation, invalid UTF-8 or trailing bytes are rejected.
+
+The TypeScript SDK requests 0x400 during handshake and only enables
+refresh after the grant and authentication. It uses bounded negative
+correlation IDs and requires the response to match the known parent,
+immutable send sequence, original sender and reply link in the active
+account store. A newer mutation goes through the same monotonic
+storage reducer as a live event; an exact already-known mutation is
+idempotent. An older or conflicting response, timeout, old connection
+or auth scope cannot alter a new account. Selected responses do not
+send ACKs or advance delivery cursors. Reconnection requests up to 32
+known, nondeleted, committed parents across cached conversations;
+older known parents can be selected explicitly. This is bounded
+reconciliation for in-memory known content, not full historical replay
+or durable persistence of every message across client reload.

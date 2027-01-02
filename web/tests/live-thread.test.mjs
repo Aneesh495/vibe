@@ -697,3 +697,33 @@ test('live edits and terminal deletion refresh messages, replies and staged quot
     assert.equal(await page.getByText('Late mutation',{exact:true}).count(),0);
   }finally{await browser?.close();await server.close();}
 });
+
+
+test('reconnected selected content updates the actual thread and staged reply without delivery ACK',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();const {port}=server.httpServer.address();
+    browser=await chromium.launch();const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html?content=supported');
+    const room='00000000-0000-4000-8000-000000000002';
+    const id=await page.evaluate(r=>window.fixtureReceive(r,'Offline original'),room);
+    await page.getByText('Offline original',{exact:true}).waitFor();
+    await page.getByTitle('Reply to message').first().click();
+    const composer=page.getByPlaceholder('Type a message (Enter to send)...');
+    await composer.fill('draft survives reconnect');
+    await page.evaluate(()=>window.fixtureReconnectContent());
+    await page.waitForFunction(()=>window.fixtureContentRequests()===1);
+    await page.evaluate(([r,m])=>window.fixtureContentSnapshot(r,m,'Offline edited',20),[room,id]);
+    await page.getByText('Offline edited',{exact:true}).waitFor();
+    await page.getByText(/Replying to @friend: "Offline edited"/).waitFor();
+    assert.equal(await composer.inputValue(),'draft survives reconnect');
+    await page.evaluate(()=>window.fixtureReconnectContent());
+    await page.waitForFunction(()=>window.fixtureContentRequests()===2);
+    await page.evaluate(([r,m])=>window.fixtureContentSnapshot(r,m,null,21,'owner'),[room,id]);
+    await page.getByText('[Message deleted]',{exact:true}).waitFor();
+    await page.getByText('Reply target was deleted. Your draft text is unchanged.',{exact:true}).waitFor();
+    assert.equal(await composer.inputValue(),'draft survives reconnect');
+    assert.equal(await page.evaluate(()=>window.fixtureContentAcks()),0);
+  }finally{await browser?.close();await server.close();}
+});

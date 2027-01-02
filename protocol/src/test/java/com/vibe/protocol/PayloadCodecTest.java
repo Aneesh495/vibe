@@ -205,4 +205,19 @@ class PayloadCodecTest {
                 new SubscribePayload(conv,0,1,java.util.List.of(parent),true))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void selectedContentSnapshotMatchesSharedWireFixture() {
+        var conv = UUID.fromString("f2345678-1234-1234-fedc-123456789abc");
+        var parent = UUID.fromString("00000000-0000-4000-8000-000000000003");
+        var reply = UUID.fromString("00000000-0000-4000-8000-000000000004");
+        var hex = java.util.HexFormat.of().parseHex(
+                "f234567812341234fedc123456789abc00000000000040008000000000000003000000000000000a0000000000000014000000000000003200000000000004d20005616c6963650005616c6963650100000000000040008000000000000004000006cf80f09f9982");
+        var expected = ByteBuffer.wrap(hex);
+        var original = new ContentSnapshotPayload(conv,parent,10,20,50,"alice","alice",reply,1234,false,"π🙂");
+        assertThat(original.encode()).isEqualTo(expected);
+        assertThat(ContentSnapshotPayload.decode(expected.duplicate())).isEqualTo(original);
+        var request = new ContentSnapshotRequestPayload(conv,parent);
+        assertThat(request.encode()).isEqualTo(ByteBuffer.wrap(java.util.Arrays.copyOf(hex,32)));
+    }
 }

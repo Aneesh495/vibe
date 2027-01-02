@@ -17,6 +17,8 @@ export enum FrameType {
   ATTACHMENT_CHUNK = 0x0D,
   CANCEL = 0x0E,
   ERROR = 0x0F,
+  CONTENT_SNAPSHOT_REQUEST = 0x10,
+  CONTENT_SNAPSHOT_RESULT = 0x11,
 }
 
 export enum FrameFlags {
