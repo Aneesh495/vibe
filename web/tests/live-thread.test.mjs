@@ -663,3 +663,37 @@ test('explicit selected reaction refresh preserves stale counts until authoritat
     assert.equal(await refresh.isDisabled(),true);
   }finally{await browser?.close();await server.close();}
 });
+
+test('live edits and terminal deletion refresh messages, replies and staged quotes',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen();const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const room='00000000-0000-4000-8000-000000000002';
+    const id=await page.evaluate(r=>window.fixtureReceive(r,'Original parent'),room);
+    await page.getByText('Original parent',{exact:true}).waitFor();
+    await page.evaluate(([r,m])=>window.fixtureReceive(r,'Child reply',m),[room,id]);
+    await page.getByText('Replying to friend: Original parent',{exact:true}).waitFor();
+    await page.getByTitle('Reply to message').first().click();
+    await page.getByText(/Replying to @friend: "Original parent"/).waitFor();
+    await page.evaluate(([r,m])=>window.fixtureReceiveReaction(r,m,true,10),[room,id]);
+    await page.getByTitle('Reaction 👍 (1)').waitFor();
+    await page.evaluate(([r,m])=>window.fixtureReceiveMutation(r,m,'Updated parent',20),[room,id]);
+    await page.getByText('Updated parent',{exact:true}).waitFor();
+    await page.getByText('Replying to friend: Updated parent',{exact:true}).waitFor();
+    await page.getByText(/Replying to @friend: "Updated parent"/).waitFor();
+    await page.getByText('Edited',{exact:true}).waitFor();
+    await page.evaluate(([r,m])=>window.fixtureReceiveMutation(r,m,null,21,'owner'),[room,id]);
+    await page.getByText('[Message deleted]',{exact:true}).waitFor();
+    await page.getByText('Replying to a deleted message',{exact:true}).waitFor();
+    await page.getByText('Reply target was deleted. Your draft text is unchanged.',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Updated parent',{exact:true}).count(),0);
+    assert.equal(await page.getByRole('button',{name:'Remove staged reply'}).count(),0);
+    assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
+    await page.evaluate(([r,m])=>window.fixtureReceiveMutation(r,m,'Late mutation',22),[room,id]);
+    assert.equal(await page.getByText('Late mutation',{exact:true}).count(),0);
+  }finally{await browser?.close();await server.close();}
+});

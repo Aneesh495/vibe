@@ -278,6 +278,23 @@ export function decodeReactionSnapshotBody(bytes: Uint8Array): {
   return {messageId, complete: status === 0, actors};
 }
 
+// Inner edit body is target UUID plus a bounded UTF-8 string; deletion
+// carries only the target UUID. Reject trailing bytes and invalid encoding.
+export function decodeMessageMutationBody(bytes: Uint8Array, deleted: boolean): {messageId: string; content: string | null} {
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  if (bytes.byteLength<16) throw new Error('Invalid mutation target');
+  const messageId=BufferUtil.readUUID(view,0).value;
+  if (deleted) {
+    if (bytes.byteLength!==16) throw new Error('Invalid deletion body length');
+    return {messageId,content:null};
+  }
+  if (bytes.byteLength<18) throw new Error('Invalid edit body length');
+  const length=view.getUint16(16,false);
+  if (bytes.byteLength!==18+length) throw new Error('Invalid edit body length');
+  const content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes.subarray(18));
+  return {messageId,content};
+}
+
 // Inner MESSAGE_SENT event body, matching the Java domain event codec.
 export interface MessageSentBody {
   messageId: string;

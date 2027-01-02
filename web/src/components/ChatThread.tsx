@@ -31,6 +31,20 @@ const newDraft = (): ComposerDraft => ({
   reactionPending: new Set(), reactionError: null,
 });
 
+
+const reconcileReplyDraft=(draft: ComposerDraft, target: StoredMessage) => {
+  const update=(reply: StagedReply|null): StagedReply|null=>{
+    if (reply?.messageId!==target.messageId) return reply;
+    return target.deleted?null:{...reply,content:target.content.length>30?target.content.slice(0,27)+'...':target.content};
+  };
+  if (draft.reply?.messageId===target.messageId && target.deleted) {
+    draft.error='Reply target was deleted. Your draft text is unchanged.';
+    draft.revision++;
+  }
+  draft.reply=update(draft.reply);
+  draft.rejectedReply=update(draft.rejectedReply);
+};
+
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '🎉', '🔥', '🚀'];
 
 export const ChatThread: React.FC<ChatThreadProps> = ({
@@ -91,7 +105,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     draft.revision++;
     renderDraft(draft);
   };
-  const canReply = (msg: StoredMessage) => msg.seqNumber > 0n &&
+  const canReply = (msg: StoredMessage) => !msg.deleted && msg.seqNumber > 0n &&
     (msg.status === MessageDeliveryStatus.COMMITTED || msg.status === MessageDeliveryStatus.DELIVERED || msg.status === MessageDeliveryStatus.READ) &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(msg.messageId);
   const reactionKey = (messageId: string, emoji: string) => JSON.stringify([messageId, emoji]);
@@ -114,6 +128,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     if (conversationId && !draft) {
       draft = newDraft();
       draftStore.current.entries.set(conversationId, draft);
+    }
+    if (draft&&conversationId) {
+      const ids=new Set([draft.reply?.messageId,draft.rejectedReply?.messageId]);
+      for (const row of client.storage.getMessages(conversationId))
+        if (ids.has(row.messageId)) reconcileReplyDraft(draft,row);
     }
     scope.current = {client, conversationId, currentUserId, draft: draft ?? null};
     renderDraft(draft ?? null);
@@ -150,7 +169,18 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     const offReceipt = client.on('outboxSettled', refresh);
     const offReaction = client.on('reaction', refresh);
     const offReactionState = client.on('reactionStateChanged', refresh);
-    return () => { offMessage(); offQueued(); offReceipt(); offReaction(); offReactionState(); };
+    const offMutation=client.on('messageMutated',(eventConversationId,messageId)=>{
+      if (draftStore.current.client===client && draftStore.current.currentUserId===currentUserId) {
+        const draft=draftStore.current.entries.get(eventConversationId);
+        const target=client.storage.getMessages(eventConversationId).find(row=>row.messageId===messageId);
+        if (draft&&target) {
+          reconcileReplyDraft(draft,target);
+          if (scope.current.draft===draft) renderDraft(draft);
+        }
+      }
+      refresh(eventConversationId);
+    });
+    return () => { offMessage(); offQueued(); offReceipt(); offReaction(); offReactionState(); offMutation(); };
   }, [client, conversation?.conversationId, currentUserId]);
 
   const handleSend = async (e?: React.FormEvent) => {
@@ -375,22 +405,23 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 }}
               >
                 {/* Reply quote preview if present */}
-                {msg.replyToMessageId && (
+                {!msg.deleted && msg.replyToMessageId && (
                   <div style={{
                     padding: '4px 8px', background: 'rgba(0,0,0,0.2)',
                     borderLeft: '3px solid var(--accent-primary)',
                     borderRadius: 4, fontSize: 11, color: 'var(--text-secondary)'
                   }}>
                     {parent
-                      ? `Replying to ${parent.senderId}: ${parent.content.slice(0, 100)}`
+                      ? (parent.deleted?'Replying to a deleted message':`Replying to ${parent.senderId}: ${parent.content.slice(0, 100)}`)
                       : 'Replying to previous message'}
                   </div>
                 )}
 
                 <div>{msg.content}</div>
+                {msg.edited && !msg.deleted && <span style={{fontSize:10,color:'var(--text-muted)'}}>Edited</span>}
 
                 {/* Inline Attachment Preview */}
-                {msg.attachmentName && (
+                {!msg.deleted && msg.attachmentName && (
                   <div style={{
                     display: 'flex', alignItems: 'center', gap: 8,
                     padding: '6px 10px', background: 'rgba(0,0,0,0.15)',

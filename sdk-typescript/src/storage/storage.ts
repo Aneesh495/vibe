@@ -24,6 +24,10 @@ export interface StoredMessage {
   replyToMessageId?: string;
   reactions?: Record<string, string[]>;
   reactionsUnavailable?: boolean;
+  mutationSeq?: bigint;
+  mutationSender?: string;
+  edited?: boolean;
+  deleted?: boolean;
 }
 
 export interface OutboxItem {
@@ -367,9 +371,14 @@ export class VibeClientStorage {
       if (existing.status === MessageDeliveryStatus.READ &&
           msg.status === MessageDeliveryStatus.DELIVERED) return;
       list[idx] = {...msg,
+        ...(existing.mutationSeq !== undefined ? {mutationSeq: existing.mutationSeq,
+          mutationSender: existing.mutationSender, edited: existing.edited,
+          deleted: existing.deleted, content: existing.content} : {}),
         ...(msg.reactions === undefined && existing.reactions !== undefined ? {reactions: existing.reactions} : {}),
         ...(msg.reactionsUnavailable === undefined && existing.reactionsUnavailable !== undefined
-          ? {reactionsUnavailable: existing.reactionsUnavailable} : {})};
+          ? {reactionsUnavailable: existing.reactionsUnavailable} : {}),
+        ...(existing.deleted ? {attachmentId:undefined,attachmentName:undefined,attachmentSize:undefined,
+          reactions:{},reactionsUnavailable:false} : {})};
       if (existing.seqNumber !== msg.seqNumber) {
         list.sort((a, b) => a.seqNumber < b.seqNumber ? -1 : a.seqNumber > b.seqNumber ? 1 : 0);
       }
@@ -381,6 +390,40 @@ export class VibeClientStorage {
     this.messages.set(msg.conversationId, list);
   }
 
+
+  // A mutation is not a new message or a new send identity. The live
+  // envelope's sequence is independent of the immutable send sequence.
+  public applyMessageMutation(conversationId: string, messageId: string, sender: string,
+      seq: bigint, content: string | null): 'applied' | 'known' | 'rejected' {
+    const list=this.messages.get(conversationId);
+    const index=list?.findIndex(row=>row.messageId===messageId)??-1;
+    if (!list || index<0 || !sender) return 'rejected';
+    const row=list[index];
+    const deleted=content===null;
+    // The authenticated server authorizes owner deletions. An edit must
+    // still name the original author; do not infer a moderator role locally.
+    if (row.seqNumber<=0n || seq<=row.seqNumber || (!deleted&&sender!==row.senderId)) return 'rejected';
+    const previous=row.mutationSeq;
+    if (previous!==undefined && seq<previous) return deleted&&!row.deleted?'rejected':'known';
+    if (previous===seq) {
+      return !!row.deleted===deleted&&row.mutationSender===sender&&(deleted||row.content===content)
+        ? 'known':'rejected';
+    }
+    if (row.deleted) return 'rejected';
+    if (deleted) {
+      const parentKey=JSON.stringify([conversationId,messageId]);
+      const prefix=parentKey.slice(0,-1)+',';
+      for (const key of this.reactionVersions.keys()) if (key.startsWith(prefix)) this.reactionVersions.delete(key);
+      this.reactionWatermarks.delete(parentKey);
+      this.unavailableReactionWatermarks.delete(parentKey);
+      list[index]={...row,content:'[Message deleted]',deleted:true,edited:false,mutationSeq:seq,mutationSender:sender,
+        attachmentId:undefined,attachmentName:undefined,attachmentSize:undefined,reactions:{},reactionsUnavailable:false};
+    } else {
+      list[index]={...row,content,edited:true,mutationSeq:seq,mutationSender:sender};
+    }
+    return 'applied';
+  }
+
   public applyReaction(conversationId: string, messageId: string, emoji: string,
       userId: string, seq: bigint, present: boolean): boolean {
     const list = this.messages.get(conversationId);
@@ -388,7 +431,7 @@ export class VibeClientStorage {
     const index = list.findIndex(m => m.messageId === messageId);
     if (index < 0) return false;
     const message = list[index];
-    if (message.seqNumber <= 0n || seq <= message.seqNumber) return false;
+    if (message.deleted || message.seqNumber <= 0n || seq <= message.seqNumber) return false;
     const watermark = this.reactionWatermarks.get(JSON.stringify([conversationId,messageId]));
     if (watermark !== undefined && seq <= watermark) return true;
     const key = JSON.stringify([conversationId, messageId, emoji, userId]);
@@ -414,7 +457,7 @@ export class VibeClientStorage {
     const parentKey = JSON.stringify([conversationId,messageId]);
     const previousWatermark = this.reactionWatermarks.get(parentKey);
     const unavailable = this.unavailableReactionWatermarks.get(parentKey);
-    if (message.seqNumber <= 0n || watermark < message.seqNumber ||
+    if (message.deleted || message.seqNumber <= 0n || watermark < message.seqNumber ||
         (unavailable !== undefined && watermark < unavailable) ||
         (previousWatermark !== undefined && watermark <= previousWatermark)) return false;
 
@@ -456,7 +499,7 @@ export class VibeClientStorage {
     const key = JSON.stringify([conversationId,messageId]);
     const complete = this.reactionWatermarks.get(key);
     const unavailable = this.unavailableReactionWatermarks.get(key);
-    if (message.seqNumber <= 0n || watermark < message.seqNumber ||
+    if (message.deleted || message.seqNumber <= 0n || watermark < message.seqNumber ||
         (complete !== undefined && watermark <= complete) ||
         (unavailable !== undefined && watermark <= unavailable)) return false;
     // This is an availability watermark, not a complete-state or delivery
@@ -471,7 +514,7 @@ export class VibeClientStorage {
   public hasReactionSnapshotAt(conversationId: string, messageId: string,
       watermark: bigint, complete: boolean, actors: [string,string][] = []): boolean {
     const parent = this.messages.get(conversationId)?.find(row=>row.messageId===messageId);
-    if (!parent || parent.seqNumber<=0n || watermark<parent.seqNumber) return false;
+    if (!parent || parent.deleted || parent.seqNumber<=0n || watermark<parent.seqNumber) return false;
     const key = JSON.stringify([conversationId,messageId]);
     if (!complete) return !!parent.reactionsUnavailable && this.unavailableReactionWatermarks.get(key)===watermark;
     if (parent.reactionsUnavailable || this.reactionWatermarks.get(key)!==watermark) return false;
