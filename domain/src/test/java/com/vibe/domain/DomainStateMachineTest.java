@@ -524,4 +524,69 @@ class DomainStateMachineTest {
                 username, passwordHasher.hash("pass"), username, "", ""
         ));
     }
+
+    @Test
+    void formerAuthorCannotEmitEditOrDeleteAfterLeaving() {
+        registerTestUser("alice", "user-alice");
+        registerTestUser("bob", "user-bob");
+        UUID conv=UUID.randomUUID(), message=UUID.randomUUID();
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(),10L,
+                "user-alice","dev","create-mutations",conv,ConversationType.GROUP,"Group",
+                List.of("user-alice","user-bob"))).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(),11L,
+                "user-bob","dev","send-mutations",message,conv,"Original",null)).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new RemoveMemberCommand(UUID.randomUUID(),12L,
+                "user-bob","dev","leave",conv,"user-bob")).isSuccess()).isTrue();
+        long before=stateMachine.getConversation(conv).currentSeq();
+        var edit=stateMachine.apply(new EditMessageCommand(UUID.randomUUID(),13L,
+                "user-bob","dev","former-edit",message,conv,"Unauthorized"));
+        var delete=stateMachine.apply(new DeleteMessageCommand(UUID.randomUUID(),14L,
+                "user-bob","dev","former-delete",message,conv));
+        assertThat(edit.errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER);
+        assertThat(delete.errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER);
+        assertThat(stateMachine.getConversation(conv).currentSeq()).isEqualTo(before);
+        assertThat(stateMachine.getMessages(conv,1,10).get(0).content()).isEqualTo("Original");
+    }
+
+    @Test
+    void deletionIsTerminalButOriginalReceiptRemainsIdempotent() {
+        registerTestUser("alice", "user-alice");
+        registerTestUser("bob", "user-bob");
+        UUID conv=UUID.randomUUID(), message=UUID.randomUUID();
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(),10L,
+                "user-alice","dev","create-terminal",conv,ConversationType.GROUP,"Group",
+                List.of("user-alice","user-bob"))).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(),11L,
+                "user-bob","dev","send-terminal",message,conv,"Initial",null)).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new EditMessageCommand(UUID.randomUUID(),12L,
+                "user-bob","dev","valid-edit",message,conv,"Edited")).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new EditMessageCommand(UUID.randomUUID(),13L,
+                "user-alice","dev","foreign-edit",message,conv,"Not author")).errorCode()).isEqualTo(ErrorCode.AUTH_FORBIDDEN);
+        assertThat(stateMachine.apply(new AddReactionCommand(UUID.randomUUID(),13L,
+                "user-bob","dev","prior-reaction",message,conv,"thumb")).isSuccess()).isTrue();
+        var deletion=new DeleteMessageCommand(UUID.randomUUID(),14L,
+                "user-alice","dev","owner-delete",message,conv);
+        var receipt=stateMachine.apply(deletion);
+        assertThat(receipt.isSuccess()).isTrue();
+        long before=stateMachine.getConversation(conv).currentSeq();
+        assertThat(stateMachine.apply(deletion).assignedSeq()).isEqualTo(receipt.assignedSeq());
+        var lateEdit=stateMachine.apply(new EditMessageCommand(UUID.randomUUID(),15L,
+                "user-bob","dev","late-edit",message,conv,"Do not resurrect"));
+        var repeat=stateMachine.apply(new DeleteMessageCommand(UUID.randomUUID(),16L,
+                "user-alice","dev","fresh-delete",message,conv));
+        assertThat(lateEdit.errorCode()).isEqualTo(ErrorCode.DOMAIN_INVALID_INPUT);
+        assertThat(repeat.errorCode()).isEqualTo(ErrorCode.DOMAIN_INVALID_INPUT);
+        assertThat(stateMachine.getConversation(conv).currentSeq()).isEqualTo(before);
+        var row=stateMachine.getMessages(conv,1,10).get(0);
+        assertThat(row.isDeleted()).isTrue();
+        assertThat(row.content()).isEqualTo("[Message deleted]");
+        assertThat(row.reactions()).isEmpty();
+        assertThat(stateMachine.reactionSnapshots(conv,"user-bob",List.of(message))).isEmpty();
+        assertThat(stateMachine.apply(new AddReactionCommand(UUID.randomUUID(),17L,
+                "user-bob","dev","late-reaction",message,conv,"thumb")).errorCode()).isEqualTo(ErrorCode.DOMAIN_INVALID_INPUT);
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(),18L,
+                "user-bob","dev","late-reply",UUID.randomUUID(),conv,"Reply",null,message)).errorCode())
+                .isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND);
+        assertThat(stateMachine.getConversation(conv).currentSeq()).isEqualTo(before);
+    }
 }

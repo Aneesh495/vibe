@@ -200,6 +200,23 @@ Object.assign(window, {
     (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
       Frame.create(FrameType.CONVERSATION_EVENT,selected?(selectedReceiptIds.get(messageId)??0n):0n,new Uint8Array(outer.buffer)));
   },
+
+  fixtureReceiveMutation(conversationId:string,messageId:string,content:string|null,version:number,sender='friend'){
+    if (!signedIn) throw new Error('Fixture has not authenticated');
+    const body=new DataView(new ArrayBuffer(16+(content===null?0:BufferUtil.stringByteLength(content))));
+    let at=BufferUtil.writeUUID(body,0,messageId);
+    if(content!==null)BufferUtil.writeString(body,at,content);
+    const bytes=new Uint8Array(body.buffer);
+    const outer=new DataView(new ArrayBuffer(16+8+16+2+BufferUtil.stringByteLength(sender)+8+BufferUtil.bytesLength(bytes)));
+    at=BufferUtil.writeUUID(outer,0,conversationId);
+    outer.setBigInt64(at,BigInt(version),false);at+=8;
+    at=BufferUtil.writeUUID(outer,at,'dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+    outer.setUint16(at,content===null?EventType.MESSAGE_DELETED:EventType.MESSAGE_EDITED,false);at+=2;
+    at=BufferUtil.writeString(outer,at,sender);outer.setBigInt64(at,1234n,false);
+    BufferUtil.writeBytes(outer,at+8,bytes);
+    (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
+      Frame.create(FrameType.CONVERSATION_EVENT,0n,new Uint8Array(outer.buffer)));
+  },
   fixtureFinishSend() {
     if (!held) throw new Error('No pending transport response');
     const { frame, resolve } = held;
@@ -236,13 +253,13 @@ Object.assign(window, {
       status: rejected?MessageDeliveryStatus.FAILED:MessageDeliveryStatus.COMMITTED});
     signedIn.emit('outboxSettled', conversationId);
   },
-  fixtureReceive(conversationId: string, content: string) {
+  fixtureReceive(conversationId: string, content: string, replyToMessageId?:string) {
     if (!signedIn) throw new Error('Fixture has not authenticated');
     seq += 1n;
     const eventId = '00000000-0000-4000-8000-' + seq.toString(16).padStart(12,'0');
     signedIn.storage.saveMessage({
       messageId: eventId, conversationId, senderId: 'friend', seqNumber: seq, content,
-      timestamp: 1750000000000, status: MessageDeliveryStatus.DELIVERED,
+      timestamp: 1750000000000, status: MessageDeliveryStatus.DELIVERED,replyToMessageId,
     });
     // The real SDK also stores the message before announcing it.
     const event = { eventId, conversationId, senderUserId: 'friend', seqNumber: seq };

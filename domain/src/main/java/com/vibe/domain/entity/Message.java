@@ -126,6 +126,7 @@ public final class Message {
         this.content = "[Message deleted]";
         this.editedAt = timestamp;
         this.attachment = null;
+        this.reactions.clear();
     }
 
     public void addReaction(String emoji, String userId) {

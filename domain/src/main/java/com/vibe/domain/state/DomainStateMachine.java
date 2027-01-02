@@ -384,7 +384,7 @@ public final class DomainStateMachine {
         // foreign parent return the same error, without leaking its location.
         if (cmd.replyToMessageId() != null) {
             Message parent = messagesById.get(cmd.replyToMessageId());
-            if (parent == null || !parent.conversationId().equals(cmd.conversationId())) {
+            if (parent == null || !parent.conversationId().equals(cmd.conversationId()) || parent.isDeleted()) {
                 return CommandExecutionResult.failure(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Reply target not found");
             }
         }
@@ -432,6 +432,10 @@ public final class DomainStateMachine {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_CONVERSATION_NOT_FOUND, "Conversation not found");
         }
 
+        if (!conv.isMember(cmd.callerUserId())) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_NOT_A_MEMBER, "Not a conversation member");
+        }
+
         Message message = messagesById.get(cmd.messageId());
         if (message == null || !message.conversationId().equals(cmd.conversationId())) {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Message not found");
@@ -439,6 +443,10 @@ public final class DomainStateMachine {
 
         if (!message.senderUserId().equals(cmd.callerUserId())) {
             return CommandExecutionResult.failure(ErrorCode.AUTH_FORBIDDEN, "Only message author may edit");
+        }
+
+        if (message.isDeleted()) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT, "Message has been deleted");
         }
 
         long assignedSeq = conv.nextSeq();
@@ -459,6 +467,10 @@ public final class DomainStateMachine {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_CONVERSATION_NOT_FOUND, "Conversation not found");
         }
 
+        if (!conv.isMember(cmd.callerUserId())) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_NOT_A_MEMBER, "Not a conversation member");
+        }
+
         Message message = messagesById.get(cmd.messageId());
         if (message == null || !message.conversationId().equals(cmd.conversationId())) {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Message not found");
@@ -470,6 +482,10 @@ public final class DomainStateMachine {
 
         if (!isAuthor && !isOwner) {
             return CommandExecutionResult.failure(ErrorCode.AUTH_FORBIDDEN, "Insufficient permissions to delete message");
+        }
+
+        if (message.isDeleted()) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT, "Message has been deleted");
         }
 
         long assignedSeq = conv.nextSeq();
@@ -495,6 +511,10 @@ public final class DomainStateMachine {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Message not found");
         }
 
+        if (message.isDeleted()) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT, "Message has been deleted");
+        }
+
         long assignedSeq = conv.nextSeq();
         message.addReaction(cmd.emoji(), cmd.callerUserId());
 
@@ -518,6 +538,10 @@ public final class DomainStateMachine {
         Message message = messagesById.get(cmd.messageId());
         if (message == null || !message.conversationId().equals(cmd.conversationId())) {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND, "Message not found");
+        }
+
+        if (message.isDeleted()) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT, "Message has been deleted");
         }
 
         long assignedSeq = conv.nextSeq();
@@ -628,7 +652,7 @@ public final class DomainStateMachine {
         var snapshots = new ArrayList<ReactionSnapshot>();
         for (UUID parent : new LinkedHashSet<>(parents)) {
             Message m = messagesById.get(parent);
-            if (m == null || !convId.equals(m.conversationId())) continue;
+            if (m == null || !convId.equals(m.conversationId()) || m.isDeleted()) continue;
             var actors = new ArrayList<ReactionActor>();
             int bytes = 19;
             boolean complete = true;

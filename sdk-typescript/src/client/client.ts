@@ -13,6 +13,7 @@ import {
   decodeCommandResult,
   decodeConversationEvent,
   decodeMessageSentBody,
+  decodeMessageMutationBody,
   decodeReactionBody,
   decodeReactionSnapshotBody,
   decodeError,
@@ -54,6 +55,7 @@ export type VibeEventMap = {
   outboxDurability: (durable: boolean, pending: number) => void;
   reaction: (convId: string, msgId: string, emoji: string, userId: string, present: boolean) => void;
   reactionStateChanged: (convId: string, msgId: string) => void;
+  messageMutated: (convId: string, msgId: string) => void;
   typing: (convId: string, userId: string, typing: boolean) => void;
   error: (code: number, message: string) => void;
   rawFrame: (dir: 'TX' | 'RX', type: string, correlationId: string, size: number, summary: string) => void;
@@ -560,7 +562,7 @@ export class VibeClient {
     conversationId = conversationId.toLowerCase();
     messageId = messageId.toLowerCase();
     const target = storage.getMessages(conversationId).find(m => m.messageId === messageId);
-    if (!target || target.seqNumber <= 0n) throw new Error('Reaction target is not committed in this conversation');
+    if (!target || target.deleted || target.seqNumber <= 0n) throw new Error('Reaction target is not committed in this conversation');
     const clientMessageId = `r-${this.randomUUID()}`;
     const type = present ? CommandType.ADD_REACTION : CommandType.REMOVE_REACTION;
     const args = {commandId: this.randomUUID(), timestamp: BigInt(Date.now()), callerUserId: owner,
@@ -596,7 +598,7 @@ export class VibeClient {
       lastKnownSeq: lastSeq,
       limit: 100,
       reactionParents: this.storage.getMessages(conversationId)
-        .filter(row => row.seqNumber > 0n && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.messageId))
+        .filter(row => !row.deleted && row.seqNumber > 0n && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.messageId))
         .slice(-100).map(row => row.messageId),
     });
     const frame = Frame.create(FrameType.SUBSCRIBE, cid, payload);
@@ -607,7 +609,7 @@ export class VibeClient {
     if (!this.canRefreshReactions) throw new Error('Reaction refresh requires a negotiated live session');
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuid.test(conversationId) || !uuid.test(messageId) ||
-        !this.storage.getMessages(conversationId).some(row => row.messageId === messageId && row.seqNumber > 0n &&
+        !this.storage.getMessages(conversationId).some(row => row.messageId === messageId && !row.deleted && row.seqNumber > 0n &&
           [MessageDeliveryStatus.COMMITTED,MessageDeliveryStatus.DELIVERED,MessageDeliveryStatus.READ].includes(row.status)))
       throw new Error('Reaction refresh requires a known committed message');
     const payload = encodeSubscribe({conversationId, lastKnownSeq: 0n, limit: 0,
@@ -745,6 +747,17 @@ export class VibeClient {
           this.transport.send(Frame.create(FrameType.ACKNOWLEDGE, ackCid, ackPayload));
 
           this.emit('message', event, content);
+        } else if (event.eventType === EventType.MESSAGE_EDITED || event.eventType === EventType.MESSAGE_DELETED) {
+          let mutation: ReturnType<typeof decodeMessageMutationBody>;
+          try { mutation=decodeMessageMutationBody(event.payload,event.eventType===EventType.MESSAGE_DELETED); }
+          catch { break; }
+          const result=this.storage.applyMessageMutation(event.conversationId,mutation.messageId,
+            event.senderUserId,event.seqNumber,mutation.content);
+          if (result==='rejected') break;
+          this.transport.send(Frame.create(FrameType.ACKNOWLEDGE,this.nextCorrelationId(),encodeAcknowledge({
+            conversationId:event.conversationId,ackType:0x01,upToSeq:event.seqNumber,ackTimestamp:BigInt(Date.now()),
+          })));
+          if (result==='applied') this.emit('messageMutated',event.conversationId,mutation.messageId);
         } else if (event.eventType === EventType.REACTION_SNAPSHOT) {
           try { this.acceptReactionSnapshot(event,decodeReactionSnapshotBody(event.payload)); }
           catch { /* Invalid or stale snapshot does not mutate state. */ }
