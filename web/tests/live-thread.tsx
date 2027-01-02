@@ -23,12 +23,16 @@ let initialLoginCalls=0,initialRegisterCalls=0,initialClosed=0;
 const initialEndpoints:string[]=[];
 const selectedRefreshes:string[]=[];
 const selectedReceiptIds=new Map<string,bigint>();
+const selectedContentIds=new Map<string,bigint>();
+let selectedContentRequests=0;
+let selectedContentAcks=0;
 function fixtureAck(frame:Frame):Frame {
-  if(new URLSearchParams(location.search).get('refresh')!=='supported')
-    return Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,new Uint8Array());
+  const query=new URLSearchParams(location.search);
+  const capabilities=(query.get('refresh')==='supported'?0x300:0)|(query.get('content')==='supported'?0x400:0);
+  if(!capabilities)return Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,new Uint8Array());
   const bytes=new Uint8Array(42);
   const view=new DataView(bytes.buffer);
-  view.setUint32(0,1,false); view.setUint16(20,16,false); view.setUint32(38,0x300,false);
+  view.setUint32(0,1,false); view.setUint16(20,16,false); view.setUint32(38,capabilities,false);
   return Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,bytes);
 }
 VibeClient.prototype.connect = function () {
@@ -61,6 +65,12 @@ VibeClient.prototype.login = async function () {
     authenticatedUserId: 'reader', authReady: true, sessionUsername:'reader', sessionToken:'fixture-initial',
     activeStorage: new VibeClientStorage(prefix,'reader'),
     transport: { isOpen: () => transportOpen, send(frame:Frame) {
+      if(frame.header.type===FrameType.CONTENT_SNAPSHOT_REQUEST){
+        const view=new DataView(frame.payload.buffer,frame.payload.byteOffset,frame.payload.byteLength);
+        selectedContentIds.set(BufferUtil.readUUID(view,16).value,frame.header.correlationId);
+        selectedContentRequests++;
+      }
+      if(frame.header.type===FrameType.ACKNOWLEDGE)selectedContentAcks++;
       if(frame.header.type===FrameType.SUBSCRIBE && frame.payload.byteLength===46){
         const view=new DataView(frame.payload.buffer,frame.payload.byteOffset,frame.payload.byteLength);
         if(view.getUint16(28,false)===0x8001){
@@ -72,6 +82,7 @@ VibeClient.prototype.login = async function () {
       return true;
     } },
     send(frame: Frame) {
+      if(frame.header.type===FrameType.HANDSHAKE)return Promise.resolve(fixtureAck(frame));
       if(frame.header.type===FrameType.AUTHENTICATE){
         const user='reader', token='fixture-resumed';
         const buf=new ArrayBuffer(1+BufferUtil.stringByteLength(user)+BufferUtil.stringByteLength(token)+8+2+2);
@@ -94,6 +105,33 @@ VibeClient.prototype.login = async function () {
 let seq = 0n;
 Object.assign(window, {
   fixtureSelectedRefreshes(){return [...selectedRefreshes];},
+  fixtureContentRequests(){return selectedContentRequests;},
+  fixtureContentAcks(){return selectedContentAcks;},
+  fixtureReconnectContent(){
+    if(!signedIn)throw new Error('No client');
+    const state=(signedIn as unknown as {handleStateChange(state:string):void}).handleStateChange;
+    transportOpen=false;state.call(signedIn,'CLOSED');
+    transportOpen=true;state.call(signedIn,'OPEN');
+  },
+  fixtureContentSnapshot(conversationId:string,messageId:string,content:string|null,version:number,actor='friend'){
+    if(!signedIn)throw new Error('No client');
+    const row=signedIn.storage.getMessages(conversationId).find(m=>m.messageId===messageId);
+    const cid=selectedContentIds.get(messageId);
+    if(!row||cid===undefined)throw new Error('No selected parent');
+    const value=content??'';
+    const buf=new ArrayBuffer(66+BufferUtil.stringByteLength(row.senderId)+BufferUtil.stringByteLength(actor)+
+      BufferUtil.stringByteLength(value)+(row.replyToMessageId?16:0));
+    const view=new DataView(buf);
+    BufferUtil.writeUUID(view,0,conversationId);BufferUtil.writeUUID(view,16,messageId);
+    view.setBigInt64(32,row.seqNumber,false);view.setBigInt64(40,BigInt(version),false);
+    view.setBigInt64(48,BigInt(version+10),false);view.setBigInt64(56,1234n,false);
+    let at=BufferUtil.writeString(view,64,row.senderId);at=BufferUtil.writeString(view,at,actor);
+    view.setUint8(at++,row.replyToMessageId?1:0);
+    if(row.replyToMessageId)at=BufferUtil.writeUUID(view,at,row.replyToMessageId);
+    view.setUint8(at++,content===null?1:0);BufferUtil.writeString(view,at,value);
+    (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
+      Frame.create(FrameType.CONTENT_SNAPSHOT_RESULT,cid,new Uint8Array(buf)));
+  },
   fixtureSelectedTimeout(ms:number){if(!signedIn)throw new Error('No client');signedIn.config.ackTimeoutMs=ms;},
   fixtureInitialEndpoints(){return [...initialEndpoints];},
   fixtureInitialCounts(){return {login:initialLoginCalls,register:initialRegisterCalls,closed:initialClosed};},
