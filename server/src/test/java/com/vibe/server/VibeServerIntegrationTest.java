@@ -333,6 +333,52 @@ class VibeServerIntegrationTest {
         }
     }
 
+
+    @Test
+    void authenticatedSubscribeCannotReplayMessagesBeforeRestrictedJoin() throws Exception {
+        String reader = "snapshot-user", writer = "history-owner";
+        String hash = com.vibe.domain.auth.PasswordHasher.hashPassword("secret123");
+        for (String user : List.of(reader, writer)) {
+            assertThat(server.durabilityAdapter().executeCommand(new RegisterUserCommand(
+                    UUID.randomUUID(), 1L, user, "dev", "register", user.equals(reader) ? "snapshot" : "owner",
+                    hash, user, "", ""), true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        UUID conv = UUID.randomUUID();
+        assertThat(server.durabilityAdapter().executeCommand(new CreateConversationCommand(
+                UUID.randomUUID(), 2L, writer, "dev", "create", conv, ConversationType.GROUP,
+                "History", List.of(writer)), true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        server.durabilityAdapter().stateMachine().getConversation(conv).setHistoryVisibility(
+                com.vibe.domain.entity.HistoryVisibility.FROM_JOIN);
+        assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(
+                UUID.randomUUID(), 3L, writer, "dev", "hidden", UUID.randomUUID(), conv,
+                "before join", null), true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(1);
+        assertThat(server.durabilityAdapter().executeCommand(new com.vibe.domain.command.AddMemberCommand(
+                UUID.randomUUID(), 4L, writer, "dev", "join", conv, reader,
+                com.vibe.domain.entity.MemberRole.MEMBER), true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(2);
+        assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(
+                UUID.randomUUID(), 5L, writer, "dev", "visible", UUID.randomUUID(), conv,
+                "after join", null), true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(3);
+        NioClientTransport transport = new NioClientTransport();
+        transport.start();
+        try {
+            BlockingQueue<Frame> frames = new LinkedBlockingQueue<>();
+            NioConnection client = snapshotClient(transport, frames, "history-reader", 0);
+            client.send(Frame.create(FrameType.SUBSCRIBE, 301L, new SubscribePayload(conv, 0L, 1).encode()));
+            Frame delivered = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(delivered).isNotNull();
+            assertThat(delivered.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+            assertThat(ConversationEventPayload.decode(delivered.payload().duplicate()).seqNumber()).isEqualTo(3L);
+            client.send(Frame.create(FrameType.HEARTBEAT, 302L, null));
+            Frame heartbeat = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(heartbeat).isNotNull();
+            assertThat(heartbeat.type()).isEqualTo(FrameType.HEARTBEAT);
+            assertThat(heartbeat.correlationId()).isEqualTo(302L);
+            client.close();
+        } finally {
+            transport.close();
+        }
+    }
+
     private NioConnection snapshotClient(NioClientTransport transport, BlockingQueue<Frame> frames,
                                          String device, int capabilities) throws Exception {
         NioConnection conn = transport.connect("127.0.0.1", tcpPort, (c, frame) ->

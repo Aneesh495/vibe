@@ -421,4 +421,106 @@ class DeliveryEngineTest {
         assertThat(recovered.actors()).hasSize(256);
         assertThat(recovered.watermark()).isGreaterThan(watermark);
     }
+
+    private record ReplayFixture(UUID conv, UUID hidden, UUID visible, UUID blocked, long visibleSeq) {}
+
+    private ReplayFixture restrictedReplayFixture() {
+        UUID conv = UUID.randomUUID();
+        UUID hidden = UUID.randomUUID(), visible = UUID.randomUUID(), blocked = UUID.randomUUID();
+        for (String user : List.of("alice", "bob", "carol")) {
+            assertThat(stateMachine.apply(new RegisterUserCommand(UUID.randomUUID(), 1L,
+                    user, "dev", "register", user, "h", user, "", "")).isSuccess()).isTrue();
+        }
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(), 2L,
+                "alice", "dev", "create", conv, ConversationType.GROUP, "Restricted",
+                List.of("alice", "carol"))).isSuccess()).isTrue();
+        stateMachine.getConversation(conv).setHistoryVisibility(
+                com.vibe.domain.entity.HistoryVisibility.FROM_JOIN);
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 3L,
+                "alice", "dev", "before", hidden, conv, "before join", null)).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new com.vibe.domain.command.AddMemberCommand(UUID.randomUUID(), 4L,
+                "alice", "dev", "join", conv, "bob",
+                com.vibe.domain.entity.MemberRole.MEMBER)).isSuccess()).isTrue();
+        var recent = stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 5L,
+                "alice", "dev", "after", visible, conv, "after join", null));
+        assertThat(recent.isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 6L,
+                "carol", "dev", "blocked", blocked, conv, "blocked sender", null)).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new com.vibe.domain.command.BlockUserCommand(UUID.randomUUID(), 7L,
+                "bob", "dev", "block", "carol")).isSuccess()).isTrue();
+
+        return new ReplayFixture(conv, hidden, visible, blocked, recent.assignedSeq());
+    }
+
+    @Test
+    void restrictedReplayPaginatesVisibleMessagesAndDoesNotAdvanceHiddenCursor() throws Exception {
+        var f = restrictedReplayFixture();
+        var peer = new MockTransportConnection();
+        var session = new UserSession("bob", "dev", peer);
+        engine.replayConversation(f.conv(), 1L, 1, session);
+        Frame frame = peer.pollFrame(1, TimeUnit.SECONDS);
+        assertThat(frame).isNotNull();
+        var row = ConversationEventPayload.decode(frame.payload().duplicate());
+        assertThat(row.seqNumber()).isEqualTo(f.visibleSeq());
+        assertThat(session.getCursor(f.conv())).isEqualTo(f.visibleSeq());
+        engine.replayConversation(f.conv(), f.visibleSeq() + 1, 100, session);
+        assertThat(peer.pollFrame(100, TimeUnit.MILLISECONDS)).isNull();
+        assertThat(session.getCursor(f.conv())).isEqualTo(f.visibleSeq());
+    }
+
+    @Test
+    void selectedReactionParentsUseSameHistoryAndBlockedSenderRules() {
+        var f = restrictedReplayFixture();
+        var snapshots = stateMachine.reactionSnapshots(f.conv(), "bob",
+                List.of(f.hidden(), f.blocked(), f.visible()));
+        assertThat(snapshots).extracting(DomainStateMachine.ReactionSnapshot::messageId)
+                .containsExactly(f.visible());
+    }
+
+    @Test
+    void directDeliveryReplayRejectsNonmembersAndOldJoinEpoch() throws Exception {
+        var f = restrictedReplayFixture();
+        var outsider = new MockTransportConnection();
+        var outsiderSession = new UserSession("unknown", "dev", outsider);
+        engine.replayConversation(f.conv(), 1L, 100, outsiderSession);
+        assertThat(outsider.pollFrame(100, TimeUnit.MILLISECONDS)).isNull();
+        assertThat(outsiderSession.getCursor(f.conv())).isZero();
+
+        assertThat(stateMachine.apply(new com.vibe.domain.command.RemoveMemberCommand(
+                UUID.randomUUID(), 8L, "alice", "dev", "remove", f.conv(), "bob")).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new com.vibe.domain.command.AddMemberCommand(
+                UUID.randomUUID(), 9L, "alice", "dev", "rejoin", f.conv(), "bob",
+                com.vibe.domain.entity.MemberRole.MEMBER)).isSuccess()).isTrue();
+        var peer = new MockTransportConnection();
+        var session = new UserSession("bob", "dev", peer);
+        engine.replayConversation(f.conv(), 1L, 100, session);
+        assertThat(peer.pollFrame(100, TimeUnit.MILLISECONDS)).isNull();
+        assertThat(session.getCursor(f.conv())).isZero();
+        assertThat(stateMachine.reactionSnapshots(f.conv(), "bob", List.of(f.visible()))).isEmpty();
+    }
+
+    @Test
+    void replayFindsSparseHighSequenceWithoutEnumeratingAbsentSequences() throws Exception {
+        UUID conv = UUID.randomUUID();
+        assertThat(stateMachine.apply(new RegisterUserCommand(UUID.randomUUID(), 1L,
+                "alice", "dev", "reg", "alice", "h", "Alice", "", "")).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(), 2L,
+                "alice", "dev", "create", conv, ConversationType.GROUP, "Sparse",
+                List.of("alice"))).isSuccess()).isTrue();
+        long boundary = 100_000_010L;
+        stateMachine.getConversation(conv).setCurrentSeq(boundary);
+        var sent = stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 3L,
+                "alice", "dev", "late-send", UUID.randomUUID(), conv, "Sparse send", null));
+        assertThat(sent.isSuccess()).isTrue();
+        assertThat(sent.assignedSeq()).isEqualTo(boundary + 1);
+        var peer = new MockTransportConnection();
+        var session = new UserSession("alice", "dev", peer);
+        engine.replayConversation(conv, boundary, 100, session);
+        Frame frame = peer.pollFrame(1, TimeUnit.SECONDS);
+        assertThat(frame).isNotNull();
+        assertThat(ConversationEventPayload.decode(frame.payload().duplicate()).seqNumber())
+                .isEqualTo(boundary + 1);
+        assertThat(session.getCursor(conv)).isEqualTo(boundary + 1);
+        assertThat(stateMachine.getMessages(conv, boundary, 100)).hasSize(1);
+    }
 }
