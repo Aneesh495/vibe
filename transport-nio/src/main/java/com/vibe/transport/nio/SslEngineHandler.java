@@ -74,7 +74,7 @@ public final class SslEngineHandler {
 
         // Transfer any external network bytes into netIn
         if (externalNetIn != null && externalNetIn.hasRemaining()) {
-            ensureCapacity(netIn, externalNetIn.remaining());
+            netIn = ensureCapacity(netIn, externalNetIn.remaining());
             netIn.put(externalNetIn);
         }
 
@@ -87,8 +87,8 @@ public final class SslEngineHandler {
                 if (status == SSLEngineResult.Status.OK) {
                     processHandshakeStatus(channel, result.getHandshakeStatus());
                 } else if (status == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
-                    // Need more network bytes to decrypt record
-                    ensureCapacity(netIn, sslEngine.getSession().getPacketBufferSize());
+                    // netIn is in read mode here. Compact in finally so the next
+                    // append can grow the write-mode buffer without losing the suffix.
                     break;
                 } else if (status == SSLEngineResult.Status.BUFFER_OVERFLOW) {
                     appIn = resizeBuffer(appIn, sslEngine.getSession().getApplicationBufferSize() * 2);
@@ -256,28 +256,27 @@ public final class SslEngineHandler {
         }
     }
 
-    private ByteBuffer resizeBuffer(ByteBuffer old, int newCapacity) {
-        if (newCapacity > MAX_BUFFER_SIZE) {
-            throw new IllegalStateException("TLS buffer resize requested " + newCapacity + " exceeding max bound " + MAX_BUFFER_SIZE);
+    // Both growth helpers receive a write-mode buffer. Retain exactly the
+    // bytes already written and leave the replacement ready for appending.
+    private ByteBuffer resizeBuffer(ByteBuffer old, int requiredCapacity) {
+        if (requiredCapacity > MAX_BUFFER_SIZE || old.capacity() >= MAX_BUFFER_SIZE) {
+            throw new IllegalStateException("TLS buffer resize exceeds bound " + MAX_BUFFER_SIZE);
         }
-        ByteBuffer newBuffer = ByteBuffer.allocate(Math.max(old.capacity() * 2, newCapacity));
+        int capacity = Math.min(MAX_BUFFER_SIZE, Math.max(old.capacity() * 2, requiredCapacity));
+        ByteBuffer expanded = ByteBuffer.allocate(capacity);
         old.flip();
-        newBuffer.put(old);
-        return newBuffer;
+        expanded.put(old);
+        return expanded;
     }
 
-    private void ensureCapacity(ByteBuffer buffer, int additionalBytes) {
-        if (buffer.remaining() < additionalBytes) {
-            int needed = buffer.position() + additionalBytes;
-            if (needed > buffer.capacity()) {
-                if (needed > MAX_BUFFER_SIZE) {
-                    throw new IllegalStateException("Buffer overflow: needed " + needed + " exceeding max " + MAX_BUFFER_SIZE);
-                }
-                ByteBuffer expanded = ByteBuffer.allocate(Math.max(buffer.capacity() * 2, needed));
-                buffer.flip();
-                expanded.put(buffer);
-            }
+    private ByteBuffer ensureCapacity(ByteBuffer buffer, int additionalBytes) {
+        if (additionalBytes > MAX_BUFFER_SIZE - buffer.position()) {
+            throw new IllegalStateException("TLS input buffer exceeds bound " + MAX_BUFFER_SIZE);
         }
+        if (buffer.remaining() >= additionalBytes) {
+            return buffer;
+        }
+        return resizeBuffer(buffer, buffer.position() + additionalBytes);
     }
 
     @FunctionalInterface
