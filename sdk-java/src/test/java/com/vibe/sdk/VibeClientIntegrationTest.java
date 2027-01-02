@@ -1005,11 +1005,13 @@ class VibeClientIntegrationTest {
             while(client.isConnected() && events.isEmpty() && System.nanoTime()<deadline) Thread.sleep(10);
             assertThat(server.stateMachine().getMessages(conversation,1,10)).hasSize(1);
             var remote=server.stateMachine().getMessages(conversation,1,10).getFirst();
+            long cachedCursor=store.getConversation(conversation).orElseThrow().lastSeq();
+            var cachedRows=store.getMessages(conversation,10,0);
             assertSoftly(soft -> {
                 soft.assertThat(client.isConnected()).as("failed durable receive closes only this session").isFalse();
                 soft.assertThat(events).as("no successful listener event without cursor commit").isEmpty();
-                soft.assertThat(store.getConversation(conversation).orElseThrow().lastSeq()).isZero();
-                soft.assertThat(store.getMessages(conversation,10,0)).noneMatch(
+                soft.assertThat(cachedCursor).isZero();
+                soft.assertThat(cachedRows).noneMatch(
                         row -> row.status()==MessageDeliveryStatus.DELIVERED);
                 soft.assertThat(server.stateMachine().getConversation(conversation).getMember(auth.userId()).lastDeliveredSeq())
                         .as("no delivery acknowledgement of failed local commit").isZero();
