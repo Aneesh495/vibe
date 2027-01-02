@@ -43,11 +43,13 @@ public final class NioConnection implements TransportConnection {
     private final SslEngineHandler sslHandler;
 
     private final FrameDecoder decoder = new FrameDecoder();
-    private final Queue<ByteBuffer> outboundQueue = new ConcurrentLinkedQueue<>();
+    private record Outbound(ByteBuffer buffer, int size, Runnable drained) { }
+    private final Object outboundLock = new Object();
+    private final Queue<Outbound> outboundQueue = new ConcurrentLinkedQueue<>();
     private final AtomicInteger pendingWriteBytes = new AtomicInteger(0);
 
     private final ByteBuffer readBuffer = ByteBuffer.allocate(64 * 1024);
-    private ByteBuffer activeOutboundBuffer = null;
+    private Outbound activeOutbound = null;
 
     private final AtomicReference<ConnectionState> state = new AtomicReference<>(ConnectionState.CONNECTING);
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
@@ -188,38 +190,47 @@ public final class NioConnection implements TransportConnection {
      * @return true if enqueued; false if dropped due to backpressure
      */
     public boolean send(Frame frame) {
+        return sendTracked(frame, null);
+    }
+
+    @Override
+    public boolean sendTracked(Frame frame, Runnable drained) {
         if (isClosed.get()) {
             return false;
         }
-
         ByteBuffer buffer = FrameEncoder.encode(frame);
         int frameSize = buffer.remaining();
 
-        // Check backpressure limits
-        if (pendingWriteBytes.addAndGet(frameSize) > MAX_PENDING_WRITE_BYTES) {
-            pendingWriteBytes.addAndGet(-frameSize);
-            metrics.recordBackpressureDrop();
-            log.warn("Backpressure limit exceeded for connection {} (user={}); dropping frame {}",
-                    connectionId, userId, frame.type());
-            // Slow consumer: schedule disconnect with error
-            close(new IOException("Slow consumer exceeded outbound buffer quota"));
-            return false;
+        synchronized (outboundLock) {
+            if (isClosed.get()) {
+                return false;
+            }
+            if (pendingWriteBytes.get() <= MAX_PENDING_WRITE_BYTES - frameSize) {
+                pendingWriteBytes.addAndGet(frameSize);
+                outboundQueue.offer(new Outbound(buffer, frameSize, drained));
+                metrics.incrementFramesEncoded();
+            } else {
+                buffer = null;
+            }
         }
-
-        outboundQueue.offer(buffer);
-        metrics.incrementFramesEncoded();
-        scheduleWriteInterest();
-        return true;
+        if (buffer != null) {
+            return scheduleWriteInterest();
+        }
+        metrics.recordBackpressureDrop();
+        log.warn("Backpressure limit exceeded for connection {} (user={}); dropping frame {}",
+                connectionId, userId, frame.type());
+        close(new IOException("Slow consumer exceeded outbound buffer quota"));
+        return false;
     }
 
     /**
      * Signals reactor thread to enable OP_WRITE interest if pending writes exist.
      */
-    public void scheduleWriteInterest() {
+    public boolean scheduleWriteInterest() {
         if (isClosed.get()) {
-            return;
+            return false;
         }
-        reactor.submitTask(() -> {
+        if (!reactor.submitTask(() -> {
             SelectionKey key = selectionKey;
             if (key != null && key.isValid()) {
                 int currentOps = key.interestOps();
@@ -227,7 +238,11 @@ public final class NioConnection implements TransportConnection {
                     key.interestOps(currentOps | SelectionKey.OP_WRITE);
                 }
             }
-        });
+        })) {
+            close(new IOException("Unable to schedule outbound writes"));
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -257,6 +272,9 @@ public final class NioConnection implements TransportConnection {
                 sslHandler.unwrap(channel, readBuffer, plainText -> {
                     decoder.decode(plainText, this::dispatchFrame);
                 });
+                if (sslHandler.hasPendingOutput()) {
+                    scheduleWriteInterest();
+                }
                 if (sslHandler.isHandshakeFinished() && state.get() == ConnectionState.HANDSHAKING_TLS) {
                     setState(ConnectionState.HANDSHAKING_PROTOCOL);
                 }
@@ -279,13 +297,17 @@ public final class NioConnection implements TransportConnection {
         touch();
         try {
             while (true) {
-                if (activeOutboundBuffer == null || !activeOutboundBuffer.hasRemaining()) {
-                    if (activeOutboundBuffer != null) {
-                        pendingWriteBytes.addAndGet(-activeOutboundBuffer.capacity());
-                    }
-                    activeOutboundBuffer = outboundQueue.poll();
-                    if (activeOutboundBuffer == null) {
-                        // All pending writes drained! Clear OP_WRITE interest to prevent busy spin
+                if (activeOutbound == null) {
+                    activeOutbound = outboundQueue.poll();
+                    if (activeOutbound == null) {
+                        if (sslHandler != null && sslHandler.hasPendingOutput()) {
+                            if (!sslHandler.wrap(ByteBuffer.allocate(0), channel)) {
+                                break;
+                            }
+                            if (sslHandler.isHandshakeFinished() && state.get() == ConnectionState.HANDSHAKING_TLS) {
+                                setState(ConnectionState.HANDSHAKING_PROTOCOL);
+                            }
+                        }
                         SelectionKey key = selectionKey;
                         if (key != null && key.isValid()) {
                             key.interestOps(key.interestOps() & ~SelectionKey.OP_WRITE);
@@ -293,24 +315,29 @@ public final class NioConnection implements TransportConnection {
                         break;
                     }
                 }
-
-                int before = activeOutboundBuffer.remaining();
+                Outbound outbound = activeOutbound;
+                ByteBuffer buffer = outbound.buffer();
+                int before = buffer.remaining();
                 boolean success;
                 if (sslHandler != null) {
-                    success = sslHandler.wrap(activeOutboundBuffer, channel);
+                    success = sslHandler.wrap(buffer, channel);
                 } else {
-                    channel.write(activeOutboundBuffer);
+                    channel.write(buffer);
                     success = true;
                 }
-
-                int written = before - activeOutboundBuffer.remaining();
+                int written = before - buffer.remaining();
                 if (written > 0) {
                     metrics.addBytesWritten(written);
                 }
-
-                if (!success || activeOutboundBuffer.hasRemaining()) {
-                    // Socket output buffer full; remain subscribed to OP_WRITE
+                if (!success || buffer.hasRemaining()) {
+                    // A TLS plaintext buffer may be exhausted while its
+                    // encrypted suffix is still pending. Retain the frame.
                     break;
+                }
+                activeOutbound = null;
+                pendingWriteBytes.addAndGet(-outbound.size());
+                if (outbound.drained() != null) {
+                    outbound.drained().run();
                 }
             }
         } catch (Exception e) {
@@ -336,6 +363,12 @@ public final class NioConnection implements TransportConnection {
             return;
         }
 
+        synchronized (outboundLock) {
+            Outbound abandoned;
+            while ((abandoned = outboundQueue.poll()) != null) {
+                pendingWriteBytes.addAndGet(-abandoned.size());
+            }
+        }
         setState(ConnectionState.CLOSING);
 
         if (sslHandler != null) {

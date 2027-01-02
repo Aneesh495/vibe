@@ -7,6 +7,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import java.io.ByteArrayOutputStream;
+import java.nio.channels.WritableByteChannel;
+import java.util.Arrays;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -84,6 +88,75 @@ class NioTlsTransportTest {
         byte[] cPayload = new byte[cFrame.payloadLength()];
         cFrame.payload().get(cPayload);
         assertThat(cPayload).isEqualTo(securePayload);
+    }
+
+    private static final class ControlledWire implements WritableByteChannel {
+        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        private int allowance = Integer.MAX_VALUE;
+        void limit(int count) { allowance = count; }
+        @Override public int write(ByteBuffer src) {
+            int n = Math.min(src.remaining(), allowance);
+            byte[] data = new byte[n];
+            src.get(data);
+            bytes.writeBytes(data);
+            allowance -= n;
+            return n;
+        }
+        byte[] take() {
+            byte[] data = bytes.toByteArray();
+            bytes.reset();
+            return data;
+        }
+        @Override public boolean isOpen() { return true; }
+        @Override public void close() { }
+    }
+
+    @Test
+    void partialTlsRecordSurvivesZeroWriteAndEmptyPlaintextRetry(@TempDir Path tempDir) throws Exception {
+        String password = "vibe-test-password";
+        KeyStore keys = TlsContextFactory.generateDevKeyStore(tempDir, password);
+        KeyStore trust = TlsContextFactory.loadKeyStore(tempDir.resolve("truststore.p12"), password.toCharArray());
+        SSLEngine serverEngine = TlsContextFactory.createSSLContext(keys, password.toCharArray(), null).createSSLEngine();
+        SSLEngine clientEngine = TlsContextFactory.createSSLContext(null, null, trust).createSSLEngine("localhost", 443);
+        serverEngine.setUseClientMode(false);
+        clientEngine.setUseClientMode(true);
+        SslEngineHandler serverHandler = new SslEngineHandler(serverEngine, Runnable::run);
+        SslEngineHandler clientHandler = new SslEngineHandler(clientEngine, Runnable::run);
+        ControlledWire toServer = new ControlledWire();
+        ControlledWire toClient = new ControlledWire();
+        clientHandler.beginHandshake();
+        serverHandler.beginHandshake();
+        clientHandler.processHandshakeStatus(toServer, clientEngine.getHandshakeStatus());
+        serverHandler.processHandshakeStatus(toClient, serverEngine.getHandshakeStatus());
+        for (int i = 0; i < 100; i++) {
+            byte[] c = toServer.take();
+            byte[] s = toClient.take();
+            if (c.length != 0) serverHandler.unwrap(toClient, ByteBuffer.wrap(c), ignored -> {});
+            if (s.length != 0) clientHandler.unwrap(toServer, ByteBuffer.wrap(s), ignored -> {});
+            if (clientHandler.isHandshakeFinished() && serverHandler.isHandshakeFinished()
+                    && c.length == 0 && s.length == 0) break;
+        }
+        assertThat(clientHandler.isHandshakeFinished()).isTrue();
+        assertThat(serverHandler.isHandshakeFinished()).isTrue();
+        // A single TLS record consumes all the plaintext but cannot finish
+        // writing ciphertext. The retry must send only the pending suffix.
+        byte[] data = new byte[1024];
+        Arrays.fill(data, (byte) 0x5a);
+        ByteBuffer plaintext = ByteBuffer.wrap(data);
+        toServer.limit(17);
+        assertThat(clientHandler.wrap(plaintext, toServer)).isFalse();
+        assertThat(plaintext.hasRemaining()).isFalse();
+        assertThat(clientHandler.hasPendingOutput()).isTrue();
+        toServer.limit(Integer.MAX_VALUE);
+        assertThat(clientHandler.wrap(plaintext, toServer)).isTrue();
+        assertThat(clientHandler.hasPendingOutput()).isFalse();
+        ByteArrayOutputStream decoded = new ByteArrayOutputStream();
+        serverHandler.unwrap(toClient, ByteBuffer.wrap(toServer.take()), plain -> {
+            byte[] part = new byte[plain.remaining()];
+            plain.get(part);
+            decoded.writeBytes(part);
+        });
+        assertThat(decoded.toByteArray()).isEqualTo(data);
     }
 
     @Test
