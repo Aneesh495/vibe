@@ -20,3 +20,21 @@ storage contract.
 The domain regression covers a send, edit and owner deletion with decreasing
 timestamps, intervening reaction, exact retries before and after restoration,
 and a legacy snapshot stripped of the new fields.
+
+## Historical visibility fence
+
+The original send sequence is also the history visibility coordinate, not
+the most recent edit sequence. On a successful new membership command, store
+the committed join sequence; an active member's role update retains its
+join boundary and cursors. Rejoining after removal establishes a new
+boundary. FROM_JOIN search admits an existing member only for a send
+sequence at or after the known join. An edited message cannot acquire a
+new history position by virtue of its edit.
+
+Conversation snapshots persist the policy and member join sequence. A
+legacy snapshot with a missing member join sequence does not fabricate a
+join time; it cannot authorize FROM_JOIN history. Legacy snapshots missing
+the policy retain the original default ALL behavior because no historical
+policy is recoverable from those bytes. This is the search authority
+boundary and a prerequisite for selected content reconciliation, not a
+claim that all old delivery paths implement FROM_JOIN.
