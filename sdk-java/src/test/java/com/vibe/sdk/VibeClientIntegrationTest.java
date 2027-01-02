@@ -332,6 +332,9 @@ class VibeClientIntegrationTest {
     private static final class ReceiptProxy implements AutoCloseable {
         private final ServerSocket listener;
         private final AtomicInteger upstreamPort;
+        private final AtomicBoolean stripHandshakeCapabilities=new AtomicBoolean();
+        private final AtomicInteger selectedContentRequests=new AtomicInteger();
+        private final CompletableFuture<Integer> observedServerGrant=new CompletableFuture<>();
         private final boolean dropResult;
         private final boolean timeoutResult;
         private final AtomicReference<Socket> timeoutSource = new AtomicReference<>();
@@ -366,6 +369,7 @@ class VibeClientIntegrationTest {
         }
 
         int port() { return listener.getLocalPort(); }
+        void stripHandshakeCapabilities() { stripHandshakeCapabilities.set(true); }
         void arm() { armed.set(true); }
         void holdReceipt() { holdResult.set(true); arm(); }
         void releaseReceipt() { releaseResult.complete(null); }
@@ -401,6 +405,21 @@ class VibeClientIntegrationTest {
                     FrameHeader header = FrameHeader.decode(ByteBuffer.wrap(headerBytes));
                     byte[] body = input.readNBytes(header.payloadLength());
                     if (body.length != header.payloadLength()) throw new IOException("Short fixture body");
+                    if (toServer && header.type()==FrameType.HANDSHAKE && stripHandshakeCapabilities.get()) {
+                        var hello=com.vibe.protocol.payload.HandshakePayload.decode(ByteBuffer.wrap(body));
+                        var legacy=new com.vibe.protocol.payload.HandshakePayload(hello.clientVersion(),
+                                hello.clientId(),hello.deviceId(),0).encode();
+                        byte[] replacement=new byte[legacy.remaining()]; legacy.get(replacement);
+                        var modified=FrameHeader.create(FrameType.HANDSHAKE,header.flags(),header.correlationId(),replacement.length);
+                        var serialized=ByteBuffer.allocate(ProtocolConstants.HEADER_SIZE); modified.encode(serialized);
+                        output.write(serialized.array()); output.write(replacement); output.flush();
+                        continue;
+                    }
+                    if (!toServer && header.type()==FrameType.HANDSHAKE_ACK)
+                        observedServerGrant.complete(com.vibe.protocol.payload.HandshakeAckPayload.decode(
+                                ByteBuffer.wrap(body)).grantedCapabilities());
+                    if (toServer && header.type()==FrameType.CONTENT_SNAPSHOT_REQUEST)
+                        selectedContentRequests.incrementAndGet();
                     if (toServer && header.type() == FrameType.COMMAND) {
                         var command = CommandPayload.decode(ByteBuffer.wrap(body));
                         if (command.commandType() == CommandType.SEND_MESSAGE) {
@@ -1246,6 +1265,36 @@ class VibeClientIntegrationTest {
                     assertThat(rows.get(1).replyToMessageId()).isEqualTo(parentId);
                     assertThat(reopened.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(before);
                 }
+            }
+        }
+    }
+
+    @Test
+    void selectedContentRefreshNeverUsesUnnegotiatedLegacyServer(@TempDir Path clientDir) throws Exception {
+        try (ReceiptProxy proxy=new ReceiptProxy(tcpPort,false)) {
+            proxy.stripHandshakeCapabilities();
+            try (VibeClient client=new VibeClient(proxyConfig(proxy,clientDir,"legacy-content"))) {
+                client.start().get(5,TimeUnit.SECONDS);
+                var auth=client.register("legacycontent","fixture-pass","Legacy","Fixture","").get(5,TimeUnit.SECONDS);
+                assertThat(auth.isSuccess()).isTrue();
+                // The real server received a zero-capability request and
+                // generated its own acknowledgement. No response is forged.
+                assertThat(proxy.observedServerGrant.get(5,TimeUnit.SECONDS)).isZero();
+                assertThat(client.createConversation(ConversationType.GROUP,"Legacy fixture",List.of(auth.userId()))
+                        .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                UUID conv=client.storage().getAllConversations().getFirst().conversationId();
+                assertThat(client.sendMessage(conv,"legacy original",null).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                var row=client.storage().getMessages(conv,10,0).getFirst();
+                assertThat(row.replyIdentityKnown()).isTrue();
+                assertThat(client.storage().knowsContentParent(conv,row.messageId())).isTrue();
+                long before=client.storage().getConversation(conv).orElseThrow().lastSeq();
+                assertThatThrownBy(() -> client.refreshMessageContent(conv,row.messageId()).get(5,TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(UnsupportedOperationException.class);
+                assertThat(proxy.selectedContentRequests.get()).isZero();
+                assertThat(client.storage().getMessages(conv,10,0).getFirst().content()).isEqualTo("legacy original");
+                assertThat(client.storage().getConversation(conv).orElseThrow().lastSeq()).isEqualTo(before);
+                assertThat(client.sendMessage(conv,"still connected",null).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+                assertThat(proxy.selectedContentRequests.get()).isZero();
             }
         }
     }
