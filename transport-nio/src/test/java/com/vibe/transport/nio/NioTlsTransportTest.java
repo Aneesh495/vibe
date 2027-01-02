@@ -160,6 +160,72 @@ class NioTlsTransportTest {
     }
 
     @Test
+    void coalescedTlsRecordsGrowInputBuffer(@TempDir Path tempDir) throws Exception {
+        verifyCoalescedTlsRecords(tempDir, 0);
+    }
+
+    @Test
+    void partialTlsRecordSurvivesInputGrowth(@TempDir Path tempDir) throws Exception {
+        verifyCoalescedTlsRecords(tempDir, 137);
+    }
+
+    private void verifyCoalescedTlsRecords(Path tempDir, int prefix) throws Exception {
+        String password = "vibe-test-password";
+        KeyStore keys = TlsContextFactory.generateDevKeyStore(tempDir, password);
+        KeyStore trust = TlsContextFactory.loadKeyStore(tempDir.resolve("truststore.p12"), password.toCharArray());
+        SSLEngine serverEngine = TlsContextFactory.createSSLContext(keys, password.toCharArray(), null).createSSLEngine();
+        SSLEngine clientEngine = TlsContextFactory.createSSLContext(null, null, trust).createSSLEngine("localhost", 443);
+        serverEngine.setUseClientMode(false);
+        clientEngine.setUseClientMode(true);
+        SslEngineHandler serverHandler = new SslEngineHandler(serverEngine, Runnable::run);
+        SslEngineHandler clientHandler = new SslEngineHandler(clientEngine, Runnable::run);
+        ControlledWire toServer = new ControlledWire();
+        ControlledWire toClient = new ControlledWire();
+        clientHandler.beginHandshake();
+        serverHandler.beginHandshake();
+        clientHandler.processHandshakeStatus(toServer, clientEngine.getHandshakeStatus());
+        serverHandler.processHandshakeStatus(toClient, serverEngine.getHandshakeStatus());
+        for (int i = 0; i < 100; i++) {
+            byte[] c = toServer.take();
+            byte[] s = toClient.take();
+            if (c.length != 0) serverHandler.unwrap(toClient, ByteBuffer.wrap(c), ignored -> {});
+            if (s.length != 0) clientHandler.unwrap(toServer, ByteBuffer.wrap(s), ignored -> {});
+            if (clientHandler.isHandshakeFinished() && serverHandler.isHandshakeFinished()
+                    && c.length == 0 && s.length == 0) break;
+        }
+        assertThat(clientHandler.isHandshakeFinished()).isTrue();
+        assertThat(serverHandler.isHandshakeFinished()).isTrue();
+
+        byte[] data = new byte[100 * 1024];
+        new java.util.Random(149).nextBytes(data);
+        ByteBuffer plaintext = ByteBuffer.wrap(data);
+        assertThat(clientHandler.wrap(plaintext, toServer)).isTrue();
+        assertThat(plaintext.hasRemaining()).isFalse();
+        byte[] ciphertext = toServer.take();
+        assertThat(ciphertext.length).isGreaterThan(100 * 1024);
+
+        ByteArrayOutputStream decoded = new ByteArrayOutputStream();
+        SslEngineHandler.PlainTextConsumer collect = plain -> {
+            byte[] part = new byte[plain.remaining()];
+            plain.get(part);
+            decoded.writeBytes(part);
+        };
+        if (prefix > 0) {
+            serverHandler.unwrap(toClient, ByteBuffer.wrap(ciphertext, 0, prefix), collect);
+            assertThat(decoded.size()).isZero();
+        }
+        // A rejected oversized append must not consume input or discard a held record.
+        ByteBuffer oversized = ByteBuffer.allocate(2 * 1024 * 1024 + 1);
+        assertThatThrownBy(() -> serverHandler.unwrap(toClient, oversized, collect))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(oversized.position()).isZero();
+        serverHandler.unwrap(toClient, ByteBuffer.wrap(ciphertext, prefix, ciphertext.length - prefix), collect);
+        assertThat(decoded.toByteArray()).isEqualTo(data);
+        assertThat(serverHandler.unwrap(toClient, ByteBuffer.allocate(0), collect)).isTrue();
+        assertThat(decoded.toByteArray()).isEqualTo(data);
+    }
+
+    @Test
     void testUntrustedCertificateRejection(@TempDir Path tempDir, @TempDir Path otherTempDir) throws Exception {
         String password = "vibe-test-password";
         KeyStore serverKeyStore = TlsContextFactory.generateDevKeyStore(tempDir, password);
