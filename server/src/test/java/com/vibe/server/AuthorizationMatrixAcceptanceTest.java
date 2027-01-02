@@ -320,6 +320,7 @@ class AuthorizationMatrixAcceptanceTest {
         handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,306L,targeted));
         var snapshot = conn.poll(2,TimeUnit.SECONDS);
         assertThat(snapshot.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+        assertThat(snapshot.correlationId()).isEqualTo(306L);
         var only = ConversationEventPayload.decode(snapshot.payload());
         assertThat(only.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_SNAPSHOT);
         assertThat(PayloadCodecUtil.readUUID(ByteBuffer.wrap(only.payload()))).isEqualTo(publicParent);
