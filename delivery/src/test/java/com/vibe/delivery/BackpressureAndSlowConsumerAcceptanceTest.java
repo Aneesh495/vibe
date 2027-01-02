@@ -187,6 +187,58 @@ class BackpressureAndSlowConsumerAcceptanceTest {
     }
 
     @Test
+    void testConcurrentReservationsAndInlineCompletion() throws Exception {
+        ConcurrentLinkedQueue<Runnable> completions = new ConcurrentLinkedQueue<>();
+        InstrumentedConnection delayed = new InstrumentedConnection(5000) {
+            @Override public boolean sendTracked(Frame frame, Runnable drained) {
+                if (!send(frame)) return false;
+                completions.add(drained);
+                return true;
+            }
+        };
+        UserSession session = new UserSession("parallel", "device", delayed);
+        Frame frame = Frame.empty(FrameType.HEARTBEAT, 1L);
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        AtomicInteger admitted = new AtomicInteger();
+        try {
+            List<Future<?>> results = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                results.add(pool.submit(() -> {
+                    for (int n = 0; n < 400; n++) {
+                        if (session.tryEnqueue(frame, false, engine.metrics())) {
+                            admitted.incrementAndGet();
+                        }
+                    }
+                }));
+            }
+            for (Future<?> result : results) result.get(5, TimeUnit.SECONDS);
+            assertThat(admitted.get()).isEqualTo(DeliveryConstants.MAX_PENDING_DELIVERIES_PER_SESSION);
+            assertThat(session.pendingFrames()).isEqualTo(admitted.get());
+            assertThat(session.pendingBytes()).isEqualTo((long)admitted.get()*frame.totalSize());
+            Runnable release;
+            while ((release = completions.poll()) != null) release.run();
+            assertThat(session.pendingFrames()).isZero();
+            assertThat(session.pendingBytes()).isZero();
+            assertThat(session.tryEnqueue(frame, true, engine.metrics())).isTrue();
+            completions.remove().run();
+            assertThat(session.pendingFrames()).isZero();
+        } finally {
+            pool.shutdownNow();
+        }
+        UserSession inline = new UserSession("inline", "device", new InstrumentedConnection(1) {
+            @Override public boolean sendTracked(Frame frame, Runnable drained) {
+                drained.run();
+                return true;
+            }
+        });
+        for (int i = 0; i < 3000; i++) {
+            assertThat(inline.tryEnqueue(frame, true, engine.metrics())).isTrue();
+        }
+        assertThat(inline.pendingFrames()).isZero();
+        assertThat(inline.pendingBytes()).isZero();
+    }
+
+    @Test
     void testTransientSignalSheddingUnderLoad() {
         InstrumentedConnection conn = new InstrumentedConnection(5000);
         UserSession session = new UserSession("user-fast", "dev-1", conn);
