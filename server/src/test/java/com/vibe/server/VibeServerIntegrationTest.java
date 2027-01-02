@@ -387,6 +387,74 @@ class VibeServerIntegrationTest {
         }
     }
 
+    @Test
+    void negotiatedReplayCarriesVersionedContentInTheSameSendFrame() throws Exception {
+        String user = "snapshot-user";
+        assertThat(server.durabilityAdapter().executeCommand(new RegisterUserCommand(UUID.randomUUID(), 10L,
+                user, "dev", "register-replay", "snapshot",
+                com.vibe.domain.auth.PasswordHasher.hashPassword("secret123"), "Snapshot", "", ""),
+                true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        UUID conv = UUID.randomUUID(), edited = UUID.randomUUID(), deleted = UUID.randomUUID(), plain = UUID.randomUUID();
+        assertThat(server.durabilityAdapter().executeCommand(new CreateConversationCommand(UUID.randomUUID(),
+                11L, user, "dev", "replay-create", conv, ConversationType.GROUP,
+                "Replay", List.of(user)), true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        for (UUID parent : List.of(edited, deleted, plain)) {
+            assertThat(server.durabilityAdapter().executeCommand(new SendMessageCommand(UUID.randomUUID(),
+                    12L, user, "dev", "send-" + parent, parent, conv, "Original", null),
+                    true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        assertThat(server.durabilityAdapter().executeCommand(new EditMessageCommand(UUID.randomUUID(),
+                9L, user, "dev", "edit-replay", edited, conv, "Edited"),
+                true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(4);
+        assertThat(server.durabilityAdapter().executeCommand(new DeleteMessageCommand(UUID.randomUUID(),
+                8L, user, "dev", "delete-replay", deleted, conv),
+                true).get(5, TimeUnit.SECONDS).assignedSeq()).isEqualTo(5);
+        NioClientTransport transport = new NioClientTransport();
+        transport.start();
+        try {
+            for (int capability : new int[] {HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT,
+                    HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT | HandshakeAckPayload.CAP_REPLAY_CONTENT}) {
+                boolean extended = (capability & HandshakeAckPayload.CAP_REPLAY_CONTENT) != 0;
+                String device = "replay-" + capability;
+                BlockingQueue<Frame> frames = new LinkedBlockingQueue<>();
+                NioConnection client = snapshotClient(transport, frames, device, capability);
+                client.send(Frame.create(FrameType.SUBSCRIBE, 301L, new SubscribePayload(conv, 0L, 10).encode()));
+                for (int index = 0; index < 3; index++) {
+                    Frame delivered = frames.poll(5, TimeUnit.SECONDS);
+                    assertThat(delivered).isNotNull();
+                    assertThat(delivered.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+                    var event = ConversationEventPayload.decode(delivered.payload().duplicate());
+                    assertThat(event.seqNumber()).isEqualTo(index + 1L);
+                    var body = ByteBuffer.wrap(event.payload());
+                    var send = com.vibe.domain.event.MessageSentEvent.decode(event.eventId(), event.conversationId(),
+                            event.seqNumber(), event.senderUserId(), event.timestamp(), body);
+                    assertThat(send.messageId()).isEqualTo(List.of(edited, deleted, plain).get(index));
+                    assertThat(send.content()).isEqualTo(List.of("Edited", "[Message deleted]", "Original").get(index));
+                    if (extended && index < 2) {
+                        var mutation = ContentSnapshotPayload.decode(body);
+                        assertThat(mutation.sendSeq()).isEqualTo(index + 1L);
+                        assertThat(mutation.mutationSeq()).isEqualTo(index + 4L);
+                        assertThat(mutation.messageId()).isEqualTo(send.messageId());
+                        assertThat(mutation.senderUserId()).isEqualTo(user);
+                        assertThat(mutation.mutationActorUserId()).isEqualTo(user);
+                        assertThat(mutation.deleted()).isEqualTo(index == 1);
+                        assertThat(mutation.content()).isEqualTo(index == 1 ? "" : "Edited");
+                    } else {
+                        assertThat(body.hasRemaining()).isFalse();
+                    }
+                }
+                client.send(Frame.create(FrameType.HEARTBEAT, 302L, null));
+                assertThat(frames.poll(5, TimeUnit.SECONDS).type()).isEqualTo(FrameType.HEARTBEAT);
+                var session = server.deliveryEngine().sessionRegistry().getSessionsForUser(user).stream()
+                        .filter(item -> item.deviceId().equals(device)).findFirst().orElseThrow();
+                assertThat(session.getCursor(conv)).isEqualTo(3);
+                client.close();
+            }
+        } finally {
+            transport.close();
+        }
+    }
+
     private NioConnection snapshotClient(NioClientTransport transport, BlockingQueue<Frame> frames,
                                          String device, int capabilities) throws Exception {
         NioConnection conn = transport.connect("127.0.0.1", tcpPort, (c, frame) ->

@@ -120,7 +120,8 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
                 sessionSalt,
                 payload.capabilities() & (HandshakeAckPayload.CAP_SELECTED_REACTION_SNAPSHOT |
                          HandshakeAckPayload.CAP_SELECTED_REACTION_RECEIPT |
-                         HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT)
+                         HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT |
+                         HandshakeAckPayload.CAP_REPLAY_CONTENT)
         );
 
         conn.setNegotiatedCapabilities(ack.grantedCapabilities());

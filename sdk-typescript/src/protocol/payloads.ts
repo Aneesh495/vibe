@@ -88,6 +88,7 @@ export function encodeHandshake(h: HandshakePayload): Uint8Array {
 export const CAP_SELECTED_REACTION_SNAPSHOT = 0x100;
 export const CAP_SELECTED_REACTION_RECEIPT = 0x200;
 export const CAP_SELECTED_CONTENT_SNAPSHOT = 0x400;
+export const CAP_REPLAY_CONTENT = 0x800;
 export function handshakeGrantedCapabilities(bytes: Uint8Array): number {
   if (bytes.byteLength < 22) return 0;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -302,9 +303,10 @@ export interface MessageSentBody {
   clientMessageId: string;
   content: string;
   replyToMessageId?: string;
+  replayContent?: ContentSnapshotPayload;
 }
 
-export function decodeMessageSentBody(bytes: Uint8Array): MessageSentBody {
+export function decodeMessageSentBody(bytes: Uint8Array, allowReplayContent = false): MessageSentBody {
   // Copy into a bounded buffer; length reads cannot escape this event.
   const view = new DataView(new Uint8Array(bytes).buffer);
   const message = BufferUtil.readUUID(view, 0);
@@ -329,11 +331,17 @@ export function decodeMessageSentBody(bytes: Uint8Array): MessageSentBody {
     return {messageId: message.value, clientMessageId: client.value, content: content.value};
   }
   const reply = view.getUint8(at++);
-  if ((reply !== 0 && reply !== 1) || at + (reply === 1 ? 16 : 0) !== view.byteLength) {
+  if ((reply !== 0 && reply !== 1) || at + (reply === 1 ? 16 : 0) > view.byteLength) {
     throw new Error('Invalid reply flag or length');
   }
+  const replyTo = reply === 1 ? BufferUtil.readUUID(view, at).value : undefined;
+  at += reply === 1 ? 16 : 0;
+  if (at !== view.byteLength && !allowReplayContent) throw new Error('Unexpected replay metadata');
+  const replayContent = at === view.byteLength ? undefined :
+    decodeContentSnapshot(new Uint8Array(view.buffer, at));
   return {messageId: message.value, clientMessageId: client.value, content: content.value,
-    ...(reply === 1 ? {replyToMessageId: BufferUtil.readUUID(view, at).value} : {})};
+    ...(replyTo === undefined ? {} : {replyToMessageId: replyTo}),
+    ...(replayContent === undefined ? {} : {replayContent})};
 }
 
 // 0x0A ACKNOWLEDGE
