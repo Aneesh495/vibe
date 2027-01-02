@@ -282,5 +282,30 @@ class AuthorizationMatrixAcceptanceTest {
         assertThat(PayloadCodecUtil.readUUID(ByteBuffer.wrap(event.payload()))).isEqualTo(publicParent);
         assertThat(session.getCursor(publicConv)).isZero();
         assertThat(conn.poll(100,TimeUnit.MILLISECONDS)).isNull();
+
+        // A snapshot-only request names one selected older parent; it
+        // must not replay even the existing public message at seq 1.
+        handler.handleFrame(conn, Frame.create(FrameType.HANDSHAKE,303L,
+                new HandshakePayload(1,"test","dev",0x100).encode()));
+        var ack = conn.poll(2,TimeUnit.SECONDS);
+        assertThat(ack.type()).isEqualTo(FrameType.HANDSHAKE_ACK);
+        var rawAck = ack.payload().duplicate();
+        assertThat(rawAck.remaining()).isEqualTo(42);
+        assertThat(rawAck.getInt(rawAck.limit()-4)).isEqualTo(0x100);
+        var targeted = ByteBuffer.allocate(62);
+        PayloadCodecUtil.writeUUID(targeted,publicConv);
+        targeted.putLong(0).putInt(0).putShort((short)0x8002);
+        PayloadCodecUtil.writeUUID(targeted,privateParent);
+        PayloadCodecUtil.writeUUID(targeted,publicParent);
+        targeted.flip();
+        session.updateCursor(publicConv,17);
+        handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,304L,targeted));
+        var snapshot = conn.poll(2,TimeUnit.SECONDS);
+        assertThat(snapshot.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+        var only = ConversationEventPayload.decode(snapshot.payload());
+        assertThat(only.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_SNAPSHOT);
+        assertThat(PayloadCodecUtil.readUUID(ByteBuffer.wrap(only.payload()))).isEqualTo(publicParent);
+        assertThat(session.getCursor(publicConv)).isEqualTo(17);
+        assertThat(conn.poll(100,TimeUnit.MILLISECONDS)).isNull();
     }
 }

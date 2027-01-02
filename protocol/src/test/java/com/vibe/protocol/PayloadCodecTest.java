@@ -159,4 +159,25 @@ class PayloadCodecTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> SubscribePayload.decode(shortParent))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void snapshotOnlySubscribeUsesExplicitWireMode() {
+        var conv = UUID.randomUUID();
+        var parent = UUID.randomUUID();
+        var raw = ByteBuffer.allocate(46);
+        PayloadCodecUtil.writeUUID(raw, conv);
+        raw.putLong(0).putInt(0).putShort((short) 0x8001);
+        PayloadCodecUtil.writeUUID(raw, parent);
+        raw.flip();
+        assertThat(SubscribePayload.decode(raw.duplicate()).encode()).isEqualTo(raw);
+    }
+
+    @Test
+    void grantedHandshakeCapabilityRoundTripsWithoutChangingLegacyAck() {
+        var legacy = new HandshakeAckPayload(1,15000,1024,7,new byte[]{1,2}).encode();
+        var extended = ByteBuffer.allocate(legacy.remaining()+4);
+        extended.put(legacy.duplicate()).putInt(0x100).flip();
+        assertThat(HandshakeAckPayload.decode(legacy.duplicate()).encode()).isEqualTo(legacy);
+        assertThat(HandshakeAckPayload.decode(extended.duplicate()).encode()).isEqualTo(extended);
+    }
 }
