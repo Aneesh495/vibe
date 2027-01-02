@@ -1087,12 +1087,13 @@ class VibeClientIntegrationTest {
             String dbName=db.getFileName().toString();
             try (var reopened = new com.vibe.sdk.storage.SqliteClientStorage(db.getParent(),dbName.substring(0,dbName.length()-3))) {
                 var afterDelete = reopened.getMessages(conversation,10,0).getFirst();
+                long deleteCursor = reopened.getConversation(conversation).orElseThrow().lastSeq();
                 assertSoftly(soft -> {
                     soft.assertThat(afterEdit.content()).as("live edit rendered").isEqualTo("edited content");
                     soft.assertThat(editCursor).as("edit cursor committed before listener").isEqualTo(edited.seqNumber());
                     soft.assertThat(afterDelete.content()).as("durable tombstone after reopen").isEqualTo("[Message deleted]");
                     soft.assertThat(afterDelete.seqNumber()).as("immutable send sequence").isEqualTo(sent.seqNumber());
-                    soft.assertThat(reopened.getConversation(conversation).orElseThrow().lastSeq())
+                    soft.assertThat(deleteCursor)
                             .as("delete cursor committed before listener").isEqualTo(deleted.seqNumber());
                     soft.assertThat(afterDelete.attachmentId()).isNull();
                 });
