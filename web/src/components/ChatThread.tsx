@@ -95,7 +95,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     (msg.status === MessageDeliveryStatus.COMMITTED || msg.status === MessageDeliveryStatus.DELIVERED || msg.status === MessageDeliveryStatus.READ) &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(msg.messageId);
   const reactionKey = (messageId: string, emoji: string) => JSON.stringify([messageId, emoji]);
-  const canReact = (msg: StoredMessage) => reactionOnline && canReply(msg) &&
+  const canReact = (msg: StoredMessage) => reactionOnline && canReply(msg) && !msg.reactionsUnavailable &&
     !!conversation && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversation.conversationId);
   useLayoutEffect(() => {
     const refresh = () => setReactionOnline(client.isTransportOpen && client.isSessionAuthenticated);
@@ -149,7 +149,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     const offQueued = client.on('outboxQueued', refresh);
     const offReceipt = client.on('outboxSettled', refresh);
     const offReaction = client.on('reaction', refresh);
-    return () => { offMessage(); offQueued(); offReceipt(); offReaction(); };
+    const offReactionState = client.on('reactionStateChanged', refresh);
+    return () => { offMessage(); offQueued(); offReceipt(); offReaction(); offReactionState(); };
   }, [client, conversation?.conversationId, currentUserId]);
 
   const handleSend = async (e?: React.FormEvent) => {
@@ -417,7 +418,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     key={emoji}
                     disabled={!canReact(msg) || reactionPending.has(reactionKey(msg.messageId, emoji))}
                     aria-pressed={msg.reactions?.[emoji]?.includes(currentUserId) ?? false}
-                    title={canReact(msg) ? `React with ${emoji}` : 'Reaction requires a live committed message'}
+                    title={msg.reactionsUnavailable ? 'Reaction state unavailable' : canReact(msg) ? `React with ${emoji}` : 'Reaction requires a live committed message'}
                     onClick={() => void handleAddReaction(msg.messageId, emoji)}
                     style={{
                       background: 'transparent', border: 'none', fontSize: 11,
@@ -429,6 +430,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 ))}
               </div>
 
+              {msg.reactionsUnavailable && (
+                <div role="status" aria-label="Reaction state unavailable" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                  Reaction state unavailable. Showing last known reactions; changes are disabled until refreshed.
+                </div>
+              )}
               {/* Reaction Pills */}
               {msg.reactions && Object.keys(msg.reactions).length > 0 && (
                 <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>

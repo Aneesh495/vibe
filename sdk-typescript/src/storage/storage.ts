@@ -23,6 +23,7 @@ export interface StoredMessage {
   attachmentSize?: number;
   replyToMessageId?: string;
   reactions?: Record<string, string[]>;
+  reactionsUnavailable?: boolean;
 }
 
 export interface OutboxItem {
@@ -105,6 +106,7 @@ export class VibeClientStorage {
   // The map is scoped to this account's in-memory message cache.
   private reactionVersions = new Map<string, {seq: bigint; present: boolean}>();
   private reactionWatermarks = new Map<string, bigint>();
+  private unavailableReactionWatermarks = new Map<string, bigint>();
   private conversations = new Map<string, StoredConversation>();
   private messages = new Map<string, StoredMessage[]>();
   private outbox: OutboxItem[] = [];
@@ -364,8 +366,10 @@ export class VibeClientStorage {
            msg.status === MessageDeliveryStatus.COMMITTED)) return;
       if (existing.status === MessageDeliveryStatus.READ &&
           msg.status === MessageDeliveryStatus.DELIVERED) return;
-      list[idx] = msg.reactions === undefined && existing.reactions !== undefined
-        ? {...msg, reactions: existing.reactions} : msg;
+      list[idx] = {...msg,
+        ...(msg.reactions === undefined && existing.reactions !== undefined ? {reactions: existing.reactions} : {}),
+        ...(msg.reactionsUnavailable === undefined && existing.reactionsUnavailable !== undefined
+          ? {reactionsUnavailable: existing.reactionsUnavailable} : {})};
       if (existing.seqNumber !== msg.seqNumber) {
         list.sort((a, b) => a.seqNumber < b.seqNumber ? -1 : a.seqNumber > b.seqNumber ? 1 : 0);
       }
@@ -409,7 +413,9 @@ export class VibeClientStorage {
     const message = list[index];
     const parentKey = JSON.stringify([conversationId,messageId]);
     const previousWatermark = this.reactionWatermarks.get(parentKey);
+    const unavailable = this.unavailableReactionWatermarks.get(parentKey);
     if (message.seqNumber <= 0n || watermark < message.seqNumber ||
+        (unavailable !== undefined && watermark < unavailable) ||
         (previousWatermark !== undefined && watermark <= previousWatermark)) return false;
 
     const current = new Map(Object.entries(message.reactions ?? {}).map(([e,u]) => [e,new Set(u)]));
@@ -435,8 +441,28 @@ export class VibeClientStorage {
       if (after.size) desired.set(emoji,after); else desired.delete(emoji);
     }
     this.reactionWatermarks.set(parentKey,watermark);
-    list[index] = {...message, reactions: Object.fromEntries(
+    this.unavailableReactionWatermarks.delete(parentKey);
+    list[index] = {...message, reactionsUnavailable: false, reactions: Object.fromEntries(
       [...desired].map(([emoji,users]) => [emoji,[...users]]))};
+    return true;
+  }
+
+  public markReactionSnapshotUnavailable(conversationId: string, messageId: string,
+      watermark: bigint): boolean {
+    const list = this.messages.get(conversationId);
+    const index = list?.findIndex(row => row.messageId === messageId) ?? -1;
+    if (!list || index < 0) return false;
+    const message = list[index];
+    const key = JSON.stringify([conversationId,messageId]);
+    const complete = this.reactionWatermarks.get(key);
+    const unavailable = this.unavailableReactionWatermarks.get(key);
+    if (message.seqNumber <= 0n || watermark < message.seqNumber ||
+        (complete !== undefined && watermark <= complete) ||
+        (unavailable !== undefined && watermark <= unavailable)) return false;
+    // This is an availability watermark, not a complete-state or delivery
+    // watermark. Live events remain useful, but cannot certify the whole set.
+    this.unavailableReactionWatermarks.set(key,watermark);
+    list[index] = {...message,reactionsUnavailable:true};
     return true;
   }
 

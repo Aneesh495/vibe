@@ -372,4 +372,53 @@ class DeliveryEngineTest {
         assertThat(emptyBody.hasRemaining()).isFalse();
         assertThat(stateMachine.reactionSnapshots(convId, "outsider", List.of(parent))).isEmpty();
     }
+    @Test
+    void oversizedReactionSnapshotsAreExplicitlyUnavailableAndNeverPartial() throws Exception {
+        UUID convId=UUID.randomUUID(), countParent=UUID.randomUUID(), byteParent=UUID.randomUUID();
+        assertThat(stateMachine.apply(new RegisterUserCommand(UUID.randomUUID(),1L,
+                "alice","dev","reg","alice","h","Alice","","")).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(),2L,
+                "alice","dev","create",convId,ConversationType.GROUP,"Notes",List.of("alice"))).isSuccess()).isTrue();
+        for (UUID parent : List.of(countParent,byteParent)) {
+            assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(),3L,
+                    "alice","dev","send-"+parent,parent,convId,"Parent",null)).isSuccess()).isTrue();
+        }
+        for (int n=0;n<256;n++) {
+            assertThat(stateMachine.apply(new AddReactionCommand(UUID.randomUUID(),4L,
+                    "alice","dev","add-"+n,countParent,convId,"e"+n)).isSuccess()).isTrue();
+        }
+        var bounded=stateMachine.reactionSnapshots(convId,"alice",List.of(countParent)).get(0);
+        assertThat(bounded.complete()).isTrue();
+        assertThat(bounded.actors()).hasSize(256);
+        assertThat(stateMachine.apply(new AddReactionCommand(UUID.randomUUID(),5L,
+                "alice","dev","over-count",countParent,convId,"extra")).isSuccess()).isTrue();
+        // Valid wire strings can still exceed the complete-set byte budget.
+        String longKey="x".repeat(65520);
+        assertThat(stateMachine.apply(new AddReactionCommand(UUID.randomUUID(),6L,
+                "alice","dev","over-bytes",byteParent,convId,longKey)).isSuccess()).isTrue();
+        long watermark=stateMachine.getConversation(convId).currentSeq();
+        var conn=new MockTransportConnection();
+        var session=new UserSession("alice","dev",conn);
+        engine.replayConversation(convId,watermark+1,100,session,List.of(countParent,byteParent));
+        for (UUID parent : List.of(countParent,byteParent)) {
+            Frame frame=conn.pollFrame(1,TimeUnit.SECONDS);
+            assertThat(frame).isNotNull();
+            var event=ConversationEventPayload.decode(frame.payload().duplicate());
+            assertThat(event.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_SNAPSHOT);
+            assertThat(event.seqNumber()).isEqualTo(watermark);
+            var body=ByteBuffer.wrap(event.payload());
+            assertThat(PayloadCodecUtil.readUUID(body)).isEqualTo(parent);
+            assertThat(body.get()).isEqualTo((byte)1);
+            assertThat(body.getShort()).isZero();
+            assertThat(body.hasRemaining()).isFalse();
+        }
+        assertThat(session.getCursor(convId)).isZero();
+
+        assertThat(stateMachine.apply(new RemoveReactionCommand(UUID.randomUUID(),7L,
+                "alice","dev","remove-extra",countParent,convId,"extra")).isSuccess()).isTrue();
+        var recovered=stateMachine.reactionSnapshots(convId,"alice",List.of(countParent)).get(0);
+        assertThat(recovered.complete()).isTrue();
+        assertThat(recovered.actors()).hasSize(256);
+        assertThat(recovered.watermark()).isGreaterThan(watermark);
+    }
 }

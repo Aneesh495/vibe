@@ -1,8 +1,0 @@
-# Reconnect reaction state
-The TypeScript subscriber can append a 16-bit count followed by up to 100 cached parent UUIDs to the original 28-byte subscription. Missing extension means the legacy replay behavior. An empty extension opts into state for newly replayed messages. On an extended request the server replays at most 100 messages, then captures state for their IDs plus the requested parents. Unknown and foreign parents are omitted.
-
-Each 0x000A conversation event carries a parent UUID, one-byte completeness status (0 complete, 1 unavailable), a 16-bit count and pairs of length-prefixed UTF-8 emoji/actor keys. The envelope sequence is a **snapshot watermark**, not a message delivery cursor. The state machine captures that watermark and reaction sets under the mutation monitor; the server does not advance its delivery cursor for the snapshot and the browser never acknowledges it as a durable event.
-
-A complete set replaces older observed state, including missed removals, but preserves per-actor live events with sequence greater than the watermark (including tombstones). Older snapshots cannot overwrite newer snapshots. Malformed, incomplete or unknown-parent snapshots never replace state. The SDK emits only actual state differences to its existing reaction listener.
-
-A snapshot is bounded to 256 actor entries and 64 KiB; oversize parents yield an explicit unavailable state rather than a falsely complete truncated set. Cached parents beyond the most recent 100 are not proactively refreshed by this request. Legacy clients still use existing message/event behavior. This is targeted state reconciliation, not general durable history replay, and does not add offline reaction commands or edit/delete recovery.

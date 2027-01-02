@@ -50,6 +50,7 @@ export type VibeEventMap = {
   outboxSettled: (conversationId: string) => void;
   outboxDurability: (durable: boolean, pending: number) => void;
   reaction: (convId: string, msgId: string, emoji: string, userId: string, present: boolean) => void;
+  reactionStateChanged: (convId: string, msgId: string) => void;
   typing: (convId: string, userId: string, typing: boolean) => void;
   error: (code: number, message: string) => void;
   rawFrame: (dir: 'TX' | 'RX', type: string, correlationId: string, size: number, summary: string) => void;
@@ -648,7 +649,12 @@ export class VibeClient {
         } else if (event.eventType === EventType.REACTION_SNAPSHOT) {
           let body: ReturnType<typeof decodeReactionSnapshotBody>;
           try { body = decodeReactionSnapshotBody(event.payload); } catch { break; }
-          if (event.senderUserId !== '' || !body.complete) break;
+          if (event.senderUserId !== '') break;
+          if (!body.complete) {
+            if (this.storage.markReactionSnapshotUnavailable(event.conversationId, body.messageId, event.seqNumber))
+              this.emit('reactionStateChanged',event.conversationId,body.messageId);
+            break;
+          }
           const before = this.storage.getMessages(event.conversationId)
             .find(row => row.messageId === body.messageId)?.reactions ?? {};
           if (!this.storage.applyReactionSnapshot(event.conversationId, body.messageId,
@@ -663,6 +669,7 @@ export class VibeClient {
             for (const user of current) if (!previous.has(user))
               this.emit('reaction',event.conversationId,body.messageId,emoji,user,true);
           }
+          this.emit('reactionStateChanged',event.conversationId,body.messageId);
           // Never acknowledge unrelated messages or mutations at the watermark.
         } else if (event.eventType === EventType.REACTION_ADDED || event.eventType === EventType.REACTION_REMOVED) {
           let body: ReturnType<typeof decodeReactionBody>;
