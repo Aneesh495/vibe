@@ -346,4 +346,32 @@ class AuthorizationMatrixAcceptanceTest {
             assertThat(session.getCursor(publicConv)).isEqualTo(17);
         }
     }
+
+    @Test
+    void authenticatedMemberRoleCommandsCannotBypassDurableAuthority() throws Exception {
+        UUID conv = UUID.randomUUID();
+        assertThat(durabilityAdapter.executeCommand(new CreateConversationCommand(UUID.randomUUID(),1L,
+                "owner","dev","create",conv,ConversationType.GROUP,"Roles",List.of("owner","admin")),true)
+                .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        assertThat(durabilityAdapter.executeCommand(new AddMemberCommand(UUID.randomUUID(),2L,"owner","dev",
+                "grant",conv,"admin",com.vibe.domain.entity.MemberRole.ADMIN),true)
+                .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        var conn=new MockConn();
+        conn.setUserId("admin"); conn.setDeviceId("dev");
+        for (var role : List.of(com.vibe.domain.entity.MemberRole.OWNER,com.vibe.domain.entity.MemberRole.MEMBER)) {
+            var cmd=new AddMemberCommand(UUID.randomUUID(),3L,"admin","dev","role-"+role,conv,
+                    "new-"+role,role);
+            var body=DomainCommandCodec.encode(cmd).array();
+            var payload=new CommandPayload(cmd.type(),cmd.clientMessageId(),conv,body);
+            handler.handleFrame(conn,Frame.create(FrameType.COMMAND,312L,payload.encode()));
+            var response=conn.poll(2,TimeUnit.SECONDS);
+            assertThat(response.type()).isEqualTo(FrameType.COMMAND_RESULT);
+            var result=CommandResultPayload.decode(response.payload());
+            assertThat(result.isSuccess()).isEqualTo(role==com.vibe.domain.entity.MemberRole.MEMBER);
+            if (!result.isSuccess()) assertThat(result.errorCode()).isEqualTo(ErrorCode.AUTH_FORBIDDEN.code());
+        }
+        assertThat(stateMachine.getConversation(conv).getMember("new-OWNER")).isNull();
+        assertThat(stateMachine.getConversation(conv).getMember("new-MEMBER").role()).isEqualTo(com.vibe.domain.entity.MemberRole.MEMBER);
+        assertThat(stateMachine.getConversation(conv).currentSeq()).isEqualTo(2L);
+    }
 }

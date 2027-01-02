@@ -676,4 +676,62 @@ class DomainStateMachineTest {
         assertThat(conversation.currentSeq()).isEqualTo(initial + 1);
         assertThat(conversation.isMember("user-bob")).isFalse();
     }
+
+    @Test
+    void memberRoleUpdatesCannotGrantOrChangeEqualOrHigherAuthority() {
+        // Each denial has an independent group; a failed authorization
+        // must not update the membership, join epoch, or sequence.
+        var denied = List.of(
+                new String[]{"admin", "admin", "OWNER"},
+                new String[]{"admin", "owner", "MEMBER"},
+                new String[]{"admin", "peer", "MEMBER"},
+                new String[]{"admin", "new", "ADMIN"},
+                new String[]{"owner", "new", "OWNER"},
+                new String[]{"owner", "owner", "MEMBER"},
+                new String[]{"member", "new", "MEMBER"}
+        );
+        var failures = new java.util.ArrayList<String>();
+        for (var attempt : denied) {
+            var state = new DomainStateMachine();
+            UUID conv = UUID.randomUUID();
+            var create = new CreateConversationCommand(UUID.randomUUID(), 1L,
+                    "owner", "dev", "create", conv, ConversationType.GROUP, "Roles",
+                    List.of("owner", "admin", "peer", "member"));
+            assertThat(state.apply(create).isSuccess()).isTrue();
+            for (String admin : List.of("admin", "peer"))
+                assertThat(state.apply(new AddMemberCommand(UUID.randomUUID(), 2L, "owner", "dev", "grant-"+admin,
+                        conv, admin, com.vibe.domain.entity.MemberRole.ADMIN)).isSuccess()).isTrue();
+            var group = state.getConversation(conv);
+            var before = group.toSnapshot();
+            var cmd = new AddMemberCommand(UUID.randomUUID(), 3L, attempt[0], "dev", "denied",
+                    conv, attempt[1], com.vibe.domain.entity.MemberRole.valueOf(attempt[2]));
+            var result = state.apply(cmd);
+            if (result.isSuccess() || result.errorCode() != ErrorCode.AUTH_FORBIDDEN ||
+                    result.event() != null || !group.toSnapshot().equals(before)) {
+                failures.add(java.util.Arrays.toString(attempt));
+            }
+        }
+        assertThat(failures).as("role hierarchy violations").isEmpty();
+
+        var state = new DomainStateMachine();
+        UUID conv = UUID.randomUUID();
+        assertThat(state.apply(new CreateConversationCommand(UUID.randomUUID(), 1L,
+                "owner", "dev", "create", conv, ConversationType.GROUP, "Roles", List.of("owner", "admin"))).isSuccess()).isTrue();
+        var group = state.getConversation(conv);
+        var originalJoin = group.getMember("admin").joinedSeq();
+        var promote = new AddMemberCommand(UUID.randomUUID(), 2L, "owner", "dev", "promote",
+                conv, "admin", com.vibe.domain.entity.MemberRole.ADMIN);
+        var result = state.apply(promote);
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(group.getMember("admin").joinedSeq()).isEqualTo(originalJoin);
+        var repeat = state.apply(promote);
+        assertThat(repeat.assignedSeq()).isEqualTo(result.assignedSeq());
+        assertThat(repeat.event()).isNull();
+        assertThat(state.apply(new AddMemberCommand(UUID.randomUUID(), 3L, "admin", "dev", "invite",
+                conv, "new", com.vibe.domain.entity.MemberRole.MEMBER)).isSuccess()).isTrue();
+        assertThat(group.getMember("new").role()).isEqualTo(com.vibe.domain.entity.MemberRole.MEMBER);
+        assertThat(state.apply(new AddMemberCommand(UUID.randomUUID(), 4L, "owner", "dev", "demote",
+                conv, "admin", com.vibe.domain.entity.MemberRole.MEMBER)).isSuccess()).isTrue();
+        assertThat(group.getMember("admin").joinedSeq()).isEqualTo(originalJoin);
+    }
 }

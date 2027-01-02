@@ -331,8 +331,16 @@ public final class DomainStateMachine {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_USER_BLOCKED, "Cannot add blocked user");
         }
 
-        long newSeq = conv.nextSeq();
         ConversationMember existing = conv.getMember(cmd.targetUserId());
+        if (cmd.strictRoleHierarchy() &&
+                (!caller.role().canManage(cmd.role()) ||
+                        (existing != null && !caller.role().canManage(existing.role())))) {
+            // Both the current and requested role must be strictly below
+            // the caller. Ownership transfer has no dedicated command.
+            return CommandExecutionResult.failure(ErrorCode.AUTH_FORBIDDEN,
+                    "Insufficient privileges to grant or change member role");
+        }
+        long newSeq = conv.nextSeq();
         if (existing == null) {
             conv.addMember(new ConversationMember(cmd.targetUserId(), cmd.role(),
                     cmd.timestamp(), 0L, 0L, newSeq));
