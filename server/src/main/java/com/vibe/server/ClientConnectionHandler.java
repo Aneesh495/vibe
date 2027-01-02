@@ -113,16 +113,20 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
         byte[] sessionSalt = new byte[16];
         secureRandom.nextBytes(sessionSalt);
 
+        int granted = payload.capabilities() & (HandshakeAckPayload.CAP_SELECTED_REACTION_SNAPSHOT |
+                HandshakeAckPayload.CAP_SELECTED_REACTION_RECEIPT |
+                HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT | HandshakeAckPayload.CAP_REPLAY_CONTENT |
+                HandshakeAckPayload.CAP_REPLAY_PAGE | HandshakeAckPayload.CAP_REPLAY_PAGE_IDENTITY);
+        if (!HandshakeAckPayload.hasReplayPageIdentity(granted)) {
+            granted &= ~HandshakeAckPayload.CAP_REPLAY_PAGE_IDENTITY;
+        }
         HandshakeAckPayload ack = new HandshakeAckPayload(
                 ProtocolConstants.VERSION_1,
                 15_000, // 15s heartbeat
                 ProtocolConstants.MAX_PAYLOAD_LENGTH,
                 System.currentTimeMillis(),
                 sessionSalt,
-                payload.capabilities() & (HandshakeAckPayload.CAP_SELECTED_REACTION_SNAPSHOT |
-                         HandshakeAckPayload.CAP_SELECTED_REACTION_RECEIPT |
-                         HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT |
-                         HandshakeAckPayload.CAP_REPLAY_CONTENT | HandshakeAckPayload.CAP_REPLAY_PAGE)
+                granted
         );
 
         conn.setNegotiatedCapabilities(ack.grantedCapabilities());

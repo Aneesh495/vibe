@@ -11,6 +11,7 @@ import com.vibe.protocol.payload.ConversationEventPayload;
 import com.vibe.protocol.payload.ContentSnapshotPayload;
 import com.vibe.protocol.payload.HandshakeAckPayload;
 import com.vibe.protocol.payload.ReplayPageResultPayload;
+import com.vibe.protocol.payload.ReplayPageRowPayload;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -193,9 +194,26 @@ public final class DeliveryEngine implements Closeable {
      * Page admission does not move cumulative delivery/ACK state.
      */
     public void enqueueReplayPage(DomainStateMachine.ReplayPage page, UserSession session, long correlationId) {
+        boolean identityRows = HandshakeAckPayload.hasReplayPageIdentity(session.connection().negotiatedCapabilities());
         for (var projection : page.messages()) {
-            Frame event = toReplayFrame(projection);
-            Frame correlated = Frame.create(FrameType.CONVERSATION_EVENT, correlationId, event.payload().duplicate());
+            Frame correlated;
+            if (identityRows) {
+                var event = projection.send();
+                var send = ConversationEventPayload.decode(toWireFrame(event).payload().duplicate());
+                var row = projection.mutation();
+                ContentSnapshotPayload mutation = row == null ? null : new ContentSnapshotPayload(
+                        row.conversationId(), row.messageId(), row.sendSeq(), row.mutationSeq(), row.watermark(),
+                        row.senderUserId(), row.mutationActorUserId(), row.replyToMessageId(),
+                        row.editedAt(), row.deleted(), row.content());
+                // A digest of a deleted or edited original body is sensitive.
+                // Only its authenticated sender can use it to reconcile their outbox.
+                String digest = session.userId().equals(event.senderUserId()) ? projection.originalSendDigest() : null;
+                var payload = new ReplayPageRowPayload(send, mutation, digest);
+                correlated = Frame.create(FrameType.REPLAY_PAGE_ROW, correlationId, payload.encode());
+            } else {
+                Frame event = toReplayFrame(projection);
+                correlated = Frame.create(FrameType.CONVERSATION_EVENT, correlationId, event.payload().duplicate());
+            }
             if (!session.tryEnqueue(correlated, true, metrics)) {
                 session.close();
                 return;

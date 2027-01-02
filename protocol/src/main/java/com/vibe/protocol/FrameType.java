@@ -22,7 +22,8 @@ public enum FrameType {
     CONTENT_SNAPSHOT_REQUEST((byte) 0x10),
     CONTENT_SNAPSHOT_RESULT((byte) 0x11),
     REPLAY_PAGE_REQUEST((byte) 0x12),
-    REPLAY_PAGE_RESULT((byte) 0x13);
+    REPLAY_PAGE_RESULT((byte) 0x13),
+    REPLAY_PAGE_ROW((byte) 0x14);
 
     private final byte code;
 
