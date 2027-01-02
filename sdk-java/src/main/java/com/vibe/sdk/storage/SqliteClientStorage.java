@@ -258,6 +258,54 @@ public final class SqliteClientStorage implements AutoCloseable {
         }
     }
 
+    /**
+     * Persist an authoritative send and its replay frontier together.
+     * A cached UUID cannot be reassigned to another conversation, sender,
+     * payload, or committed sequence. Delivery events cannot regress READ.
+     */
+    public synchronized void acceptIncomingMessage(StoredMessage incoming) throws SQLException {
+        if (incoming.seqNumber() <= 0 || incoming.status() != MessageDeliveryStatus.DELIVERED) {
+            throw new SQLException("Invalid authoritative message event");
+        }
+        transaction(() -> {
+            if (getConversation(incoming.conversationId()).isEmpty()) {
+                throw new SQLException("Cannot receive into an unknown conversation");
+            }
+            var existing = messageById(incoming.messageId());
+            if (existing.isPresent()) {
+                StoredMessage prior = existing.get();
+                if (!prior.conversationId().equals(incoming.conversationId()) ||
+                        !Objects.equals(prior.senderId(), incoming.senderId()) ||
+                        !Objects.equals(prior.content(), incoming.content()) ||
+                        !Objects.equals(prior.attachmentId(), incoming.attachmentId()) ||
+                        !Objects.equals(prior.attachmentName(), incoming.attachmentName()) ||
+                        prior.attachmentSize() != incoming.attachmentSize() ||
+                        (prior.seqNumber() != 0 && prior.seqNumber() != incoming.seqNumber())) {
+                    throw new SQLException("Incoming message conflicts with cached identity");
+                }
+            }
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "SELECT 1 FROM messages WHERE conversation_id = ? AND seq_number = ? AND message_id <> ? LIMIT 1")) {
+                ps.setString(1, incoming.conversationId().toString());
+                ps.setLong(2, incoming.seqNumber());
+                ps.setString(3, incoming.messageId().toString());
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) throw new SQLException("Incoming message conflicts with committed sequence");
+                }
+            }
+            // saveMessage preserves the tentative row's original timestamp
+            // and immutable payload. The delivery state may only advance.
+            if (existing.isEmpty() || existing.get().status() != MessageDeliveryStatus.READ ||
+                    existing.get().seqNumber() == 0) {
+                saveMessage(incoming);
+                if (existing.isPresent() && existing.get().status() == MessageDeliveryStatus.READ) {
+                    updateMessageStatus(incoming.messageId(), MessageDeliveryStatus.READ);
+                }
+            }
+            updateConversationLastSeq(incoming.conversationId(), incoming.seqNumber());
+        });
+    }
+
     public synchronized List<StoredMessage> getMessages(UUID convId, int limit, long beforeSeq) throws SQLException {
         List<StoredMessage> list = new ArrayList<>();
         // Local tentative rows have seq=0, not a historical server sequence.

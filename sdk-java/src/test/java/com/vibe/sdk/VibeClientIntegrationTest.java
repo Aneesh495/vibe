@@ -970,4 +970,66 @@ class VibeClientIntegrationTest {
             }
         }
     }
+
+    @Test
+    void incomingMessageStorageFailureNeverAcknowledgesOrSkipsReplay(@TempDir Path clientDir) throws Exception {
+        var cfg = VibeClientConfig.builder().host("127.0.0.1").port(tcpPort).tlsEnabled(false)
+                .deviceId("fixture-incoming-atomic").storageDir(clientDir)
+                .reconnectInitialDelayMs(60_000).reconnectMaxDelayMs(60_000).build();
+        try (var client = new VibeClient(cfg)) {
+            var events = new LinkedBlockingQueue<ConversationEventPayload>();
+            client.addListener(new VibeClientListener() {
+                @Override public void onMessageReceived(ConversationEventPayload event) {
+                    if (event.eventType() == ConversationEventPayload.EVENT_MESSAGE_SENT) events.offer(event);
+                }
+            });
+            client.start().get(5, TimeUnit.SECONDS);
+            var auth = client.register("incomingatomic","fixture-pass","Incoming","Fixture","")
+                    .get(5,TimeUnit.SECONDS);
+            assertThat(auth.isSuccess()).isTrue();
+            assertThat(client.createConversation(ConversationType.GROUP,"Incoming atomic",List.of(auth.userId()))
+                    .get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+            var conversation=client.storage().getAllConversations().getFirst().conversationId();
+            var store=client.storage();
+            String db="jdbc:sqlite:"+store.databasePath().toAbsolutePath();
+            try (var conn=DriverManager.getConnection(db); var stmt=conn.createStatement()) {
+                stmt.execute("CREATE TRIGGER reject_incoming_cursor BEFORE UPDATE OF last_seq ON conversations "
+                        +"BEGIN SELECT RAISE(ABORT, 'fixture cursor failure'); END");
+            }
+            try {
+                client.sendMessage(conversation,"committed while local cursor fails",null).get(5,TimeUnit.SECONDS);
+            } catch (ExecutionException expected) {
+                // A transport closure may race the authoritative command receipt.
+            }
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(client.isConnected() && events.isEmpty() && System.nanoTime()<deadline) Thread.sleep(10);
+            assertThat(server.stateMachine().getMessages(conversation,1,10)).hasSize(1);
+            var remote=server.stateMachine().getMessages(conversation,1,10).getFirst();
+            long cachedCursor=store.getConversation(conversation).orElseThrow().lastSeq();
+            var cachedRows=store.getMessages(conversation,10,0);
+            assertSoftly(soft -> {
+                soft.assertThat(client.isConnected()).as("failed durable receive closes only this session").isFalse();
+                soft.assertThat(events).as("no successful listener event without cursor commit").isEmpty();
+                soft.assertThat(cachedCursor).isZero();
+                soft.assertThat(cachedRows).noneMatch(
+                        row -> row.status()==MessageDeliveryStatus.DELIVERED);
+                soft.assertThat(server.stateMachine().getConversation(conversation).getMember(auth.userId()).lastDeliveredSeq())
+                        .as("no delivery acknowledgement of failed local commit").isZero();
+            });
+            try (var conn=DriverManager.getConnection(db); var stmt=conn.createStatement()) {
+                stmt.execute("DROP TRIGGER reject_incoming_cursor");
+            }
+            client.connect().get(5,TimeUnit.SECONDS);
+            var replay=events.poll(10,TimeUnit.SECONDS);
+            assertThat(replay).isNotNull();
+            var decoded=MessageSentEvent.decode(replay.eventId(),replay.conversationId(),replay.seqNumber(),
+                    replay.senderUserId(),replay.timestamp(),ByteBuffer.wrap(replay.payload()));
+            assertThat(decoded.messageId()).isEqualTo(remote.messageId());
+            assertThat(store.getConversation(conversation).orElseThrow().lastSeq()).isEqualTo(remote.seq());
+            assertThat(store.getMessages(conversation,10,0)).singleElement().satisfies(row -> {
+                assertThat(row.messageId()).isEqualTo(remote.messageId());
+                assertThat(row.status()).isEqualTo(MessageDeliveryStatus.DELIVERED);
+            });
+        }
+    }
 }

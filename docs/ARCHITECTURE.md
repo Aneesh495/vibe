@@ -72,3 +72,21 @@ flowchart TD
 3. **Bounded Concurrency & Backpressure**: Connection mailboxes enforce a ceiling of 2048 pending frames or 4 MiB. Transient signals (typing, presence) are dropped under pressure, while slow consumers lagging behind durable message fanout are disconnected with a resumable sequence cursor.
 4. **Idempotent At-Least-Once Delivery**: Clients supply unique `clientMessageId` tags. Resent messages due to socket reconnects match the state machine idempotency cache and return existing commit sequences without duplicate fanout.
 5. **Offline Operation**: Both desktop (SQLite) and web (browser storage) maintain local caches and append offline actions to a durable outbox that drains automatically upon reconnection.
+
+
+### Java client authoritative receive boundary
+
+A MESSAGE_SENT event is accepted into account-scoped SQLite only when its
+conversation and committed sequence are valid and the cached immutable
+message identity is compatible. The message update and subscription cursor
+advance happen in one transaction. A duplicate cannot regress a read state;
+a collision of UUID or conversation sequence is rejected. Only committed
+receive state causes the delivery acknowledgment and successful listener
+notification. Local failure invalidates the authenticated delivery epoch
+and closes its socket, preventing a later cumulative acknowledgment from
+skipping the failed event. Resubscription uses the last committed cursor.
+The Java client does not yet negotiate extended mutation replay: this
+boundary covers ordinary send events, not a complete edited/deleted history
+projection. Native integration exercises a real remote commit, injected local
+cursor failure, reconnect and replay; the storage test covers local atomicity
+and identity collisions independently.

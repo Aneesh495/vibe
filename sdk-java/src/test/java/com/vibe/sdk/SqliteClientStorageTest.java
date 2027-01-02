@@ -465,4 +465,43 @@ class SqliteClientStorageTest {
             assertThat(rs.getBytes(1)).isEqualTo(new byte[]{7});
         }
     }
+
+    @Test
+    void receiveCommitIsAtomicAndCannotReassignMessageOrConversationSequence() throws Exception {
+        UUID conv=UUID.randomUUID(), other=UUID.randomUUID(), id=UUID.randomUUID();
+        for (UUID c:List.of(conv,other))
+            storage.saveConversation(new StoredConversation(c,ConversationType.GROUP,"fixture",1L,0L,0));
+        var incoming=new StoredMessage(id,conv,"sender",7L,"original",2L,MessageDeliveryStatus.DELIVERED,null,null,0L);
+        String db="jdbc:sqlite:"+storage.databasePath().toAbsolutePath();
+        try (var conn=DriverManager.getConnection(db); var stmt=conn.createStatement()) {
+            stmt.execute("CREATE TRIGGER reject_cursor BEFORE UPDATE OF last_seq ON conversations "
+                    +"BEGIN SELECT RAISE(ABORT, 'forced cursor failure'); END");
+        }
+        assertThatThrownBy(() -> storage.acceptIncomingMessage(incoming)).isInstanceOf(SQLException.class);
+        assertThat(storage.getMessages(conv,10,0)).isEmpty();
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isZero();
+        try (var conn=DriverManager.getConnection(db); var stmt=conn.createStatement()) {
+            stmt.execute("DROP TRIGGER reject_cursor");
+        }
+        storage.acceptIncomingMessage(incoming);
+        storage.updateMessageStatus(id,MessageDeliveryStatus.READ);
+        storage.acceptIncomingMessage(incoming);
+        assertThat(storage.getMessages(conv,10,0)).singleElement().satisfies(row ->
+                assertThat(row.status()).isEqualTo(MessageDeliveryStatus.READ));
+        for (var conflict : List.of(
+                new StoredMessage(id,other,"sender",8L,"original",2L,MessageDeliveryStatus.DELIVERED,null,null,0L),
+                new StoredMessage(id,conv,"other",8L,"original",2L,MessageDeliveryStatus.DELIVERED,null,null,0L),
+                new StoredMessage(id,conv,"sender",7L,"changed",2L,MessageDeliveryStatus.DELIVERED,null,null,0L),
+                new StoredMessage(id,conv,"sender",8L,"original",2L,MessageDeliveryStatus.DELIVERED,null,null,0L),
+                new StoredMessage(UUID.randomUUID(),conv,"sender",7L,"original",2L,MessageDeliveryStatus.DELIVERED,null,null,0L))) {
+            assertThatThrownBy(() -> storage.acceptIncomingMessage(conflict)).isInstanceOf(SQLException.class);
+        }
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(7L);
+        assertThat(storage.getConversation(other).orElseThrow().lastSeq()).isZero();
+        assertThat(storage.getMessages(conv,10,0)).singleElement().satisfies(row -> {
+            assertThat(row.content()).isEqualTo("original");
+            assertThat(row.status()).isEqualTo(MessageDeliveryStatus.READ);
+        });
+        assertThat(storage.getMessages(other,10,0)).isEmpty();
+    }
 }
