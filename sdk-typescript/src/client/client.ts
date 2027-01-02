@@ -615,7 +615,9 @@ export class VibeClient {
     if (this.selectedRefreshes.size>=32 || [...this.selectedRefreshes.values()].some(request=>
         request.conversationId===conversationId && request.messageId===messageId))
       throw new Error('Reaction refresh already pending or at capacity');
-    const cid=this.nextCorrelationId();
+    // Signed wire IDs reserve a separate namespace for selected receipts;
+    // even expired error responses cannot reach unrelated session listeners.
+    const cid=-this.nextCorrelationId();
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{
         this.selectedRefreshes.delete(cid);
@@ -694,7 +696,7 @@ export class VibeClient {
     }
     // Late, duplicate or unsolicited correlated snapshots cannot mutate
     // state in a different request/account. Normal delivery uses ID zero.
-    if (cid!==0n && frame.header.type===FrameType.CONVERSATION_EVENT) return;
+    if (cid<0n || (cid!==0n && frame.header.type===FrameType.CONVERSATION_EVENT)) return;
     const pending = this.pendingRequests.get(cid);
     if (pending) {
       clearTimeout(pending.timer);

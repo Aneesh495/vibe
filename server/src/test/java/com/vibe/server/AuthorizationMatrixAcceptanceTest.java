@@ -328,13 +328,20 @@ class AuthorizationMatrixAcceptanceTest {
         assertThat(session.getCursor(publicConv)).isEqualTo(17);
         assertThat(conn.poll(100,TimeUnit.MILLISECONDS)).isNull();
 
+        var selectedAgain = new SubscribePayload(publicConv,0,0,List.of(publicParent),true);
+        handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,-306L,selectedAgain.encode()));
+        var repeat=conn.poll(2,TimeUnit.SECONDS);
+        assertThat(repeat.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+        assertThat(repeat.correlationId()).isEqualTo(-306L);
+        assertThat(session.getCursor(publicConv)).isEqualTo(17);
+
         // A foreign parent alone and a nonexistent parent are indistinguishable.
         for (UUID missing : List.of(privateParent,UUID.randomUUID())) {
             var request=new SubscribePayload(publicConv,0,0,List.of(missing),true);
-            handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,307L,request.encode()));
+            handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,-307L,request.encode()));
             var absent=conn.poll(2,TimeUnit.SECONDS);
             assertThat(absent.type()).isEqualTo(FrameType.ERROR);
-            assertThat(absent.correlationId()).isEqualTo(307L);
+            assertThat(absent.correlationId()).isEqualTo(-307L);
             assertThat(ErrorPayload.decode(absent.payload()).errorCode()).isEqualTo(ErrorCode.DOMAIN_MESSAGE_NOT_FOUND.code());
             assertThat(session.getCursor(publicConv)).isEqualTo(17);
         }

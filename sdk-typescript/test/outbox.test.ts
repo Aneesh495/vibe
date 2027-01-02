@@ -1323,6 +1323,7 @@ test('selected older parent refresh requires a negotiated capability and never r
   const selected=sent.at(-1)!;
   const view=new DataView(selected.payload.buffer,selected.payload.byteOffset,selected.payload.byteLength);
   assert.equal(selected.header.type,FrameType.SUBSCRIBE);
+  assert.ok(selected.header.correlationId<0n);
   assert.equal(view.byteLength,46);
   assert.equal(view.getBigInt64(16,false),0n);
   assert.equal(view.getUint32(24,false),0);
@@ -1358,6 +1359,10 @@ test('selected older parent refresh requires a negotiated capability and never r
   const timedOutId=sent.at(-1)!.header.correlationId;
   await assert.rejects(timeout,/timed out/);
   receive.call(h.sdk,reactionSnapshotFrame(154n,[],false,false,timedOutId));
+  let lateErrors=0;
+  h.sdk.on('error',()=>{lateErrors++;});
+  receive.call(h.sdk,Frame.create(FrameType.ERROR,timedOutId,new Uint8Array()));
+  assert.equal(lateErrors,0);
   assert.equal(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===reactionMessage)?.reactionsUnavailable,true);
   const switching=h.sdk.refreshReactions(conversation,reactionMessage);
   const switchingId=sent.at(-1)!.header.correlationId;

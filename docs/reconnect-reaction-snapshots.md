@@ -14,3 +14,5 @@ A selected older committed message can request an authoritative reaction state i
 ### Correlated selected refresh receipts
 
 Capability 0x200 adds a correlated receipt to selected snapshot requests, alongside 0x100. The SDK requires both grants, tracks at most 32 pending requests with one per parent, and checks account generation, parent, conversation, snapshot shape and watermark before reporting completion. Equal already-observed watermarks can confirm availability without replacing actors; stale or mismatched receipts cannot change state. Unavailable preserves last-known actors, late or timed-out replies are ignored, and disconnect/account switch rejects pending receipts. Older server grants cannot silently enable this receipt UI. Unsolicited reconnect snapshots still use correlation zero, and no snapshot moves the delivery cursor.
+
+The current SDK allocates negative signed wire correlation IDs exclusively for selected receipt requests. A response in that namespace after expiry cannot emit unrelated session errors or mutate state; no growing tombstone list is needed. The server echoes the exact signed ID, and other clients remain free to use positive IDs.
