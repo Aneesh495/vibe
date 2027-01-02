@@ -1193,12 +1193,12 @@ test('reaction object keys are isolated and conflicting equal versions cannot ch
   assert.deepEqual(storage.getMessages(conversation)[0].reactions?.['__proto__'], ['alice']);
 });
 
-function reactionSnapshotFrame(seq: bigint, actors: [string,string][], malformed = false) {
+function reactionSnapshotFrame(seq: bigint, actors: [string,string][], malformed = false, unavailable = false) {
   const payload = new Uint8Array(19 + actors.reduce((n,[emoji,user]) =>
     n + BufferUtil.stringByteLength(emoji) + BufferUtil.stringByteLength(user), 0) + (malformed ? 1 : 0));
   const body = new DataView(payload.buffer);
   let at = BufferUtil.writeUUID(body, 0, reactionMessage);
-  body.setUint8(at++, 0);
+  body.setUint8(at++, unavailable ? 1 : 0);
   body.setUint16(at, actors.length, false); at += 2;
   for (const [emoji,user] of actors) {
     at = BufferUtil.writeString(body, at, emoji);
@@ -1250,4 +1250,32 @@ test('authoritative snapshot repairs missed removal and addition without reverti
   receive.call(h.sdk, reactionSnapshotFrame(29n, [[reactionEmoji,'bob']]));
   receive.call(h.sdk, reactionSnapshotFrame(33n, [[reactionEmoji,'bob']], true));
   assert.deepEqual([...row().reactions?.[reactionEmoji] ?? []].sort(), ['alice','dave']);
+});
+
+test('unavailable snapshot marks retained reactions stale without acknowledging or erasing them', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  reactionParent(h.sdk.storage);
+  const receive = (h.sdk as unknown as {handleIncomingFrame(f: Frame): void}).handleIncomingFrame;
+  const row = () => h.sdk.storage.getMessages(conversation)[0] as
+    ReturnType<VibeClientStorage['getMessages']>[number] & {reactionsUnavailable?: boolean};
+  const acks: Frame[] = [];
+  Object.assign(h.transport, {send(frame: Frame) {acks.push(frame); return true;}});
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 20n, 'bob'));
+  const before = acks.length;
+  receive.call(h.sdk, reactionSnapshotFrame(40n, [], false, true));
+  assert.equal(row().reactionsUnavailable, true);
+  assert.deepEqual(row().reactions?.[reactionEmoji], ['bob']);
+  assert.equal(acks.length, before);
+  reactionParent(h.sdk.storage); // a message replay must not erase stale status
+  assert.equal(row().reactionsUnavailable, true);
+  receive.call(h.sdk, reactionSnapshotFrame(35n, []));
+  assert.equal(row().reactionsUnavailable, true);
+  assert.deepEqual(row().reactions?.[reactionEmoji], ['bob']);
+  receive.call(h.sdk, reactionSnapshotFrame(41n, []));
+  assert.equal(row().reactionsUnavailable, false);
+  assert.equal(row().reactions?.[reactionEmoji], undefined);
+  receive.call(h.sdk, reactionSnapshotFrame(40n, [], false, true));
+  assert.equal(row().reactionsUnavailable, false);
 });
