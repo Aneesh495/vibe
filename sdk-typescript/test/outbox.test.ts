@@ -1374,3 +1374,66 @@ test('selected older parent refresh requires a negotiated capability and never r
   h.transport.open=false;
   assert.throws(()=>h.sdk.refreshReactions(conversation,reactionMessage));
 });
+
+function mutationFrame(seq:bigint,content:string|null,sender='alice',parent=reactionMessage,malformed=false) {
+  const bytes=new Uint8Array(16+(content===null?0:BufferUtil.stringByteLength(content))+(malformed?1:0));
+  const body=new DataView(bytes.buffer);
+  let at=BufferUtil.writeUUID(body,0,parent);
+  if(content!==null)BufferUtil.writeString(body,at,content);
+  const outer=new DataView(new ArrayBuffer(16+8+16+2+BufferUtil.stringByteLength(sender)+8+BufferUtil.bytesLength(bytes)));
+  at=BufferUtil.writeUUID(outer,0,conversation);
+  outer.setBigInt64(at,seq,false);at+=8;
+  at=BufferUtil.writeUUID(outer,at,'dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+  outer.setUint16(at,content===null?EventType.MESSAGE_DELETED:EventType.MESSAGE_EDITED,false);at+=2;
+  at=BufferUtil.writeString(outer,at,sender);outer.setBigInt64(at,1234n,false);
+  BufferUtil.writeBytes(outer,at+8,bytes);
+  return Frame.create(FrameType.CONVERSATION_EVENT,0n,new Uint8Array(outer.buffer));
+}
+
+test('live message mutation is author-scoped, versioned and terminal on deletion',async()=>{
+  installStorage();
+  const h=harness('alice');
+  await h.sdk.login('alice','synthetic');
+  reactionParent(h.sdk.storage);
+  const receive=(h.sdk as unknown as {handleIncomingFrame(f:Frame):void}).handleIncomingFrame;
+  const row=()=>h.sdk.storage.getMessages(conversation)[0];
+  const sent:Frame[]=[];
+  Object.assign(h.transport,{send(frame:Frame){sent.push(frame);return true;}});
+  receive.call(h.sdk,mutationFrame(11n,'forged','other'));
+  receive.call(h.sdk,mutationFrame(12n,'unknown','alice','ffffffff-ffff-4fff-8fff-ffffffffffff'));
+  receive.call(h.sdk,mutationFrame(13n,'malformed','alice',reactionMessage,true));
+  assert.equal(sent.length,0);
+  assert.equal(row().content,'known parent');
+  receive.call(h.sdk,mutationFrame(20n,'Edited'));
+  assert.equal(row().content,'Edited');
+  assert.equal(row().seqNumber,10n);
+  assert.equal(row().edited,true);
+  assert.equal(sent.length,1);
+  receive.call(h.sdk,mutationFrame(19n,'Stale'));
+  assert.equal(row().content,'Edited');
+  const beforeConflict=sent.length;
+  receive.call(h.sdk,mutationFrame(20n,'Conflicting'));
+  assert.equal(sent.length,beforeConflict);
+  receive.call(h.sdk,deliveredEvent(reactionMessage,'original','known parent',10n));
+  assert.equal(row().content,'Edited');
+  receive.call(h.sdk,reactionFrame(EventType.REACTION_ADDED,21n,'bob'));
+  assert.deepEqual(row().reactions?.[reactionEmoji],['bob']);
+  receive.call(h.sdk,mutationFrame(22n,null,'owner'));
+  assert.equal(row().content,'[Message deleted]');
+  assert.equal(row().deleted,true);
+  assert.equal(row().seqNumber,10n);
+  assert.deepEqual(row().reactions,{});
+  const afterDelete=sent.length;
+  receive.call(h.sdk,mutationFrame(23n,'Resurrect'));
+  receive.call(h.sdk,mutationFrame(22n,null,'forged-owner'));
+  receive.call(h.sdk,reactionFrame(EventType.REACTION_ADDED,24n,'bob'));
+  receive.call(h.sdk,reactionSnapshotFrame(25n,[[reactionEmoji,'bob']]));
+  assert.equal(sent.length,afterDelete);
+  assert.equal(row().deleted,true);
+  assert.deepEqual(row().reactions,{});
+  receive.call(h.sdk,mutationFrame(22n,null,'owner'));
+  assert.equal(sent.length,afterDelete+1);
+  reactionParent(h.sdk.storage);
+  assert.equal(row().content,'[Message deleted]');
+  assert.equal(row().deleted,true);
+});
