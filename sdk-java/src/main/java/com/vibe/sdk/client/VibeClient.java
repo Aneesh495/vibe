@@ -4,6 +4,8 @@ import com.vibe.domain.command.*;
 import com.vibe.domain.entity.AttachmentInfo;
 import com.vibe.domain.entity.ConversationType;
 import com.vibe.domain.event.MessageSentEvent;
+import com.vibe.domain.event.MessageEditedEvent;
+import com.vibe.domain.event.MessageDeletedEvent;
 import com.vibe.protocol.Frame;
 import com.vibe.protocol.FrameType;
 import com.vibe.protocol.payload.*;
@@ -811,6 +813,22 @@ public final class VibeClient implements AutoCloseable {
                         event.seqNumber(), mse.content(), event.timestamp(), MessageDeliveryStatus.DELIVERED,
                         attId, attName, attSize
                 ));
+            } else if (event.eventType() == ConversationEventPayload.EVENT_MESSAGE_EDITED) {
+                ByteBuffer body = ByteBuffer.wrap(event.payload());
+                var edit = MessageEditedEvent.decode(event.eventId(),event.conversationId(),event.seqNumber(),
+                        event.senderUserId(),event.timestamp(),body);
+                if (body.hasRemaining() || !edit.encodePayload().equals(ByteBuffer.wrap(event.payload())))
+                    throw new IOException("Malformed message edit event");
+                active.storage().acceptIncomingMutation(event.conversationId(),edit.messageId(),
+                        event.seqNumber(),event.eventId(),event.senderUserId(),event.timestamp(),false,edit.newContent());
+            } else if (event.eventType() == ConversationEventPayload.EVENT_MESSAGE_DELETED) {
+                ByteBuffer body = ByteBuffer.wrap(event.payload());
+                var deletion = MessageDeletedEvent.decode(event.eventId(),event.conversationId(),event.seqNumber(),
+                        event.senderUserId(),event.timestamp(),body);
+                if (body.hasRemaining() || !deletion.encodePayload().equals(ByteBuffer.wrap(event.payload())))
+                    throw new IOException("Malformed message delete event");
+                active.storage().acceptIncomingMutation(event.conversationId(),deletion.messageId(),
+                        event.seqNumber(),event.eventId(),event.senderUserId(),event.timestamp(),true,"");
             }
         } catch (Exception failure) {
             // A later event must not advance the cumulative cursor past a

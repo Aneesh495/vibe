@@ -504,4 +504,61 @@ class SqliteClientStorageTest {
         });
         assertThat(storage.getMessages(other,10,0)).isEmpty();
     }
+
+    @Test
+    void mutationProjectionKeepsReceiptIdentityAndRejectsConflictsAtomically() throws Exception {
+        UUID conv=UUID.randomUUID(), foreign=UUID.randomUUID(), id=UUID.randomUUID();
+        UUID firstEdit=UUID.randomUUID();
+        for (UUID c:List.of(conv,foreign))
+            storage.saveConversation(new StoredConversation(c,ConversationType.GROUP,"fixture",1L,0L,0));
+        var send=new SendMessageCommand(UUID.randomUUID(),1L,"sender","device","late-receipt",id,conv,"original",null);
+        var item=outbox(send);
+        storage.persistPendingMessage(pending(send),item);
+        storage.acceptIncomingMessage(new StoredMessage(id,conv,"sender",7L,"original",1L,
+                MessageDeliveryStatus.DELIVERED,null,null,0L));
+        storage.acceptIncomingMutation(conv,id,8L,firstEdit,"sender",2L,false,"first edit");
+        storage.acceptIncomingMutation(conv,id,8L,firstEdit,"sender",2L,false,"first edit");
+        assertThatThrownBy(() -> storage.acceptIncomingMutation(conv,id,8L,firstEdit,"sender",2L,false,"forged"))
+                .isInstanceOf(SQLException.class);
+        assertThatThrownBy(() -> storage.acceptIncomingMutation(foreign,id,9L,UUID.randomUUID(),"sender",3L,false,"foreign"))
+                .isInstanceOf(SQLException.class);
+        assertThatThrownBy(() -> storage.acceptIncomingMutation(conv,id,9L,UUID.randomUUID(),"stranger",3L,false,"foreign actor"))
+                .isInstanceOf(SQLException.class);
+        assertThatThrownBy(() -> storage.acceptIncomingMutation(conv,UUID.randomUUID(),9L,UUID.randomUUID(),"sender",3L,false,"unseen"))
+                .isInstanceOf(SQLException.class);
+        assertThat(storage.getMessages(conv,10,0).getFirst().content()).isEqualTo("first edit");
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(8L);
+        assertThat(storage.settleQueuedMessage(item,CommandResultPayload.success(7L,1L,
+                id.toString().getBytes(StandardCharsets.UTF_8)))).isTrue();
+        assertThat(storage.getPendingOutbox()).isEmpty();
+        assertThat(storage.getMessages(conv,10,0).getFirst().content()).isEqualTo("first edit");
+        try (var conn=DriverManager.getConnection("jdbc:sqlite:"+storage.databasePath().toAbsolutePath());
+             var stmt=conn.createStatement()) {
+            stmt.execute("CREATE TRIGGER refuse_mutation_cursor BEFORE UPDATE OF last_seq ON conversations "
+                    +"BEGIN SELECT RAISE(ABORT, 'fixture cursor failure'); END");
+            assertThatThrownBy(() -> storage.acceptIncomingMutation(conv,id,9L,UUID.randomUUID(),"sender",3L,true,""))
+                    .isInstanceOf(SQLException.class);
+            assertThat(storage.getMessages(conv,10,0).getFirst().content()).isEqualTo("first edit");
+            assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(8L);
+            stmt.execute("DROP TRIGGER refuse_mutation_cursor");
+        }
+        UUID deletion=UUID.randomUUID();
+        storage.acceptIncomingMutation(conv,id,9L,deletion,"owner",3L,true,"");
+        storage.acceptIncomingMutation(conv,id,8L,firstEdit,"sender",2L,false,"first edit");
+        assertThatThrownBy(() -> storage.acceptIncomingMutation(conv,id,10L,UUID.randomUUID(),"sender",4L,false,"resurrect"))
+                .isInstanceOf(SQLException.class);
+        assertThat(storage.getMessages(conv,10,0).getFirst().content()).isEqualTo("[Message deleted]");
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(9L);
+        assertThat(storage.getConversation(foreign).orElseThrow().lastSeq()).isZero();
+
+        UUID attached=UUID.randomUUID(), attachment=UUID.randomUUID();
+        storage.acceptIncomingMessage(new StoredMessage(attached,conv,"sender",10L,"attachment",4L,
+                MessageDeliveryStatus.DELIVERED,attachment,"fixture.txt",10L));
+        storage.acceptIncomingMutation(conv,attached,11L,UUID.randomUUID(),"sender",5L,true,"");
+        var tombstone=storage.getMessages(conv,10,0).getFirst();
+        assertThat(tombstone.messageId()).isEqualTo(attached);
+        assertThat(tombstone.attachmentId()).isNull();
+        assertThat(tombstone.attachmentName()).isNull();
+        assertThat(tombstone.attachmentSize()).isZero();
+    }
 }
