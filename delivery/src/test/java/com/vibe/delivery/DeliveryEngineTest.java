@@ -359,6 +359,7 @@ class DeliveryEngineTest {
         assertThat(PayloadCodecUtil.readString(body)).isEqualTo("carol");
         assertThat(body.hasRemaining()).isFalse();
         assertThat(conn.pollFrame(100, TimeUnit.MILLISECONDS)).isNull();
+        assertThat(session.getCursor(convId)).isZero();
         // An explicit empty set after a second removal is also authoritative.
         assertThat(stateMachine.apply(new RemoveReactionCommand(UUID.randomUUID(), 7L,
                 "carol", "dev", "remove", parent, convId, "yes")).isSuccess()).isTrue();

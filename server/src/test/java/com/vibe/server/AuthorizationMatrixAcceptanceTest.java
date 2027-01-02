@@ -1,6 +1,7 @@
 package com.vibe.server;
 
 import com.vibe.delivery.DeliveryEngine;
+import com.vibe.delivery.UserSession;
 import com.vibe.domain.auth.TokenManager;
 import com.vibe.domain.command.*;
 import com.vibe.domain.durability.DurabilityAdapter;
@@ -240,5 +241,46 @@ class AuthorizationMatrixAcceptanceTest {
         CommandResultPayload result = CommandResultPayload.decode(msgResp.payload());
         assertThat(result.isSuccess()).isFalse();
         assertThat(result.errorCode()).isEqualTo(ErrorCode.DOMAIN_USER_BLOCKED.code());
+    }
+    @Test
+    void extendedSubscribeOnlyReturnsAuthorizedParentSnapshots() throws Exception {
+        for (String user : List.of("alice","bob")) {
+            assertThat(durabilityAdapter.executeCommand(new RegisterUserCommand(UUID.randomUUID(), 1L,
+                    user, "dev", "reg", user, "h", user, "", ""), true).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        UUID privateConv = UUID.randomUUID();
+        UUID publicConv = UUID.randomUUID();
+        UUID privateParent = UUID.randomUUID();
+        UUID publicParent = UUID.randomUUID();
+        for (UUID c : List.of(privateConv,publicConv)) {
+            assertThat(durabilityAdapter.executeCommand(new CreateConversationCommand(UUID.randomUUID(),2L,
+                    "alice","dev","create-"+c,c,ConversationType.GROUP,"Notes",
+                    c.equals(privateConv) ? List.of("alice") : List.of("alice","bob")),
+                    true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+            UUID parent = c.equals(privateConv) ? privateParent : publicParent;
+            assertThat(durabilityAdapter.executeCommand(new SendMessageCommand(UUID.randomUUID(),3L,
+                    "alice","dev","send-"+c,parent,c,"Parent",null),
+                    true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        var conn = new MockConn();
+        conn.setUserId("bob");
+        conn.setDeviceId("dev");
+        var session = new UserSession("bob","dev",conn);
+        deliveryEngine.sessionRegistry().registerSession(session);
+        var denied = new SubscribePayload(privateConv,10,100,List.of(privateParent));
+        handler.handleFrame(conn, Frame.create(FrameType.SUBSCRIBE,301L,denied.encode()));
+        var error = conn.poll(2,TimeUnit.SECONDS);
+        assertThat(error.type()).isEqualTo(FrameType.ERROR);
+        assertThat(ErrorPayload.decode(error.payload()).errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER.code());
+        var allowed = new SubscribePayload(publicConv,10,100,List.of(privateParent,publicParent));
+        handler.handleFrame(conn, Frame.create(FrameType.SUBSCRIBE,302L,allowed.encode()));
+        var response = conn.poll(2,TimeUnit.SECONDS);
+        assertThat(response).isNotNull();
+        var event = ConversationEventPayload.decode(response.payload());
+        assertThat(event.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_SNAPSHOT);
+        assertThat(event.conversationId()).isEqualTo(publicConv);
+        assertThat(PayloadCodecUtil.readUUID(ByteBuffer.wrap(event.payload()))).isEqualTo(publicParent);
+        assertThat(session.getCursor(publicConv)).isZero();
+        assertThat(conn.poll(100,TimeUnit.MILLISECONDS)).isNull();
     }
 }

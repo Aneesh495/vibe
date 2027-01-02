@@ -228,18 +228,22 @@ For `SEND_MESSAGE`, a successful result is a positive assigned sequence, error c
 [conversationId: uuid (16 bytes)]
 [lastKnownSeq: int64] (Client requests events strictly > lastKnownSeq)
 [limit: uint32]
+[optional: parentCount: uint16][parentUUIDs: parentCount * 16 bytes]
 ```
+The optional extension (0–100 UUIDs) opts into bounded reaction state for cached and newly replayed parents. The legacy 28-byte form is unchanged. Extended requests replay at most 100 messages.
 
 ### 6.8 `CONVERSATION_EVENT` (`0x09`)
 ```
 [conversationId: uuid (16 bytes)]
-[seqNumber: int64] (Strictly monotonic within conversation)
+[seqNumber: int64] (Durable mutation sequence, or snapshot watermark for type 0x0A)
 [eventId: uuid (16 bytes)]
-[eventType: uint16] (0x01: MessageSent, 0x02: MessageEdited, 0x03: MessageDeleted, 0x04: ReactionAdded, 0x05: MemberJoined, 0x06: MemberLeft)
+[eventType: uint16] (0x01: MessageSent, 0x02: MessageEdited, 0x03: MessageDeleted, 0x04: ReactionAdded, 0x05: ReactionRemoved, 0x06: MemberJoined, 0x07: MemberLeft, 0x08: Typing, 0x09: Presence, 0x0A: ReactionSnapshot)
 [senderUserIdLength: uint16][senderUserId: utf8]
 [timestamp: int64]
 [payloadLength: uint32][payload: event-specific binary]
 ```
+
+ReactionSnapshot is an opt-in reconciliation event, not a new mutation. Its sender is empty and its body is `[messageId: uuid][status: uint8][actorCount: uint16][emoji: string][actor: string]...`; status 0 is complete, status 1 is unavailable with zero actors. Never acknowledge a snapshot watermark as delivered. See [reconnect reaction snapshots](reconnect-reaction-snapshots.md) for merge rules and limits.
 
 ### 6.9 `ACKNOWLEDGE` (`0x0A`)
 ```

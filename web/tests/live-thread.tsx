@@ -161,6 +161,23 @@ Object.assign(window, {
     (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
       Frame.create(FrameType.CONVERSATION_EVENT,0n,new Uint8Array(outer.buffer)));
   },
+  fixtureReceiveReactionSnapshot(conversationId:string,messageId:string,actors:string[],version:number) {
+    if (!signedIn) throw new Error('Fixture has not authenticated');
+    const emoji='👍';
+    const body=new Uint8Array(19+actors.reduce((n,u)=>n+BufferUtil.stringByteLength(emoji)+BufferUtil.stringByteLength(u),0));
+    const view=new DataView(body.buffer);
+    let at=BufferUtil.writeUUID(view,0,messageId);view.setUint8(at++,0);
+    view.setUint16(at,actors.length,false);at+=2;
+    for(const user of actors){at=BufferUtil.writeString(view,at,emoji);at=BufferUtil.writeString(view,at,user);}
+    const outer=new DataView(new ArrayBuffer(16+8+16+2+2+8+BufferUtil.bytesLength(body)));
+    at=BufferUtil.writeUUID(outer,0,conversationId);outer.setBigInt64(at,BigInt(version),false);at+=8;
+    at=BufferUtil.writeUUID(outer,at,'dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+    outer.setUint16(at,EventType.REACTION_SNAPSHOT,false);at+=2;
+    at=BufferUtil.writeString(outer,at,'');outer.setBigInt64(at,1234n,false);
+    BufferUtil.writeBytes(outer,at+8,body);
+    (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
+      Frame.create(FrameType.CONVERSATION_EVENT,0n,new Uint8Array(outer.buffer)));
+  },
   fixtureFinishSend() {
     if (!held) throw new Error('No pending transport response');
     const { frame, resolve } = held;
