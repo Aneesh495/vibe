@@ -273,6 +273,14 @@ class VibeServerIntegrationTest {
             var session = server.deliveryEngine().sessionRegistry().getSessionsForUser(user).stream()
                     .filter(item -> item.deviceId().equals("snapshot-new")).findFirst().orElseThrow();
             assertThat(session.getCursor(conv)).isZero();
+            second.send(Frame.create(FrameType.SUBSCRIBE, 209L,
+                    new SubscribePayload(conv, Long.MAX_VALUE, 100).encode()));
+            second.send(Frame.create(FrameType.HEARTBEAT, 210L, null));
+            Frame settled = frames.poll(5, TimeUnit.SECONDS);
+            assertThat(settled).isNotNull();
+            assertThat(settled.type()).isEqualTo(FrameType.HEARTBEAT);
+            assertThat(settled.correlationId()).isEqualTo(210L);
+            assertThat(session.getCursor(conv)).isZero();
             second.send(Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST, 202L,
                     new ContentSnapshotRequestPayload(conv, parent).encode()));
             Frame answer = frames.poll(5, TimeUnit.SECONDS);

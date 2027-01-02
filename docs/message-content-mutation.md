@@ -35,9 +35,9 @@ Conversation snapshots persist the policy and member join sequence. A
 legacy snapshot with a missing member join sequence does not fabricate a
 join time; it cannot authorize FROM_JOIN history. Legacy snapshots missing
 the policy retain the original default ALL behavior because no historical
-policy is recoverable from those bytes. This is the search authority
-boundary and a prerequisite for selected content reconciliation, not a
-claim that all old delivery paths implement FROM_JOIN.
+policy is recoverable from those bytes. The same boundary applies to search, cursor-based send-message replay,
+and selected reaction/content queries. Live queued fanout is a separate
+path, and the send replay is not a complete mutation-event replay.
 
 ## Selected content query
 
@@ -56,5 +56,7 @@ A request is one parent; callers may issue bounded batches separately.
 Native tests cover restored history authorization, immutable previously
 captured snapshots and real loopback selection after an old message has
 been edited/deleted, including malformed and unnegotiated requests. This
-adds the server-side protocol only; existing clients neither negotiate
-nor apply this response yet.
+covers the server-side protocol. The TypeScript/browser SDK also negotiates
+the capability and applies a bounded reconnect refresh for known committed
+parents. Fresh replay without prior parent state and Java SDK parity remain
+separate concerns.
