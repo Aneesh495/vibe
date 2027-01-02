@@ -180,4 +180,29 @@ class PayloadCodecTest {
         assertThat(HandshakeAckPayload.decode(legacy.duplicate()).encode()).isEqualTo(legacy);
         assertThat(HandshakeAckPayload.decode(extended.duplicate()).encode()).isEqualTo(extended);
     }
+
+    @Test
+    void snapshotOnlyRejectsInvalidReplayFieldsAndParentCounts() {
+        var conv = UUID.randomUUID();
+        var parent = UUID.randomUUID();
+        for (int count : new int[]{0x8000,0x8101,0x8065}) {
+            var raw=ByteBuffer.allocate(30);
+            PayloadCodecUtil.writeUUID(raw,conv);
+            raw.putLong(0).putInt(0).putShort((short)count).flip();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> SubscribePayload.decode(raw))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        for (long seq : new long[]{1,42}) {
+            var raw=ByteBuffer.allocate(46);
+            PayloadCodecUtil.writeUUID(raw,conv);
+            raw.putLong(seq).putInt(0).putShort((short)0x8001);
+            PayloadCodecUtil.writeUUID(raw,parent);
+            raw.flip();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> SubscribePayload.decode(raw))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                new SubscribePayload(conv,0,1,java.util.List.of(parent),true))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

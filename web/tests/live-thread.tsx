@@ -21,6 +21,15 @@ let initialMode=new URLSearchParams(location.search).get('handshake')??'immediat
 let initialHandshake:{frame:Frame;resolve:(reply:Frame)=>void}|undefined;
 let initialLoginCalls=0,initialRegisterCalls=0,initialClosed=0;
 const initialEndpoints:string[]=[];
+const selectedRefreshes:string[]=[];
+function fixtureAck(frame:Frame):Frame {
+  if(new URLSearchParams(location.search).get('refresh')!=='supported')
+    return Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,new Uint8Array());
+  const bytes=new Uint8Array(42);
+  const view=new DataView(bytes.buffer);
+  view.setUint32(0,1,false); view.setUint16(20,16,false); view.setUint32(38,0x100,false);
+  return Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,bytes);
+}
 VibeClient.prototype.connect = function () {
   initialEndpoints.push(this.config.wsUrl);
   const client=this;
@@ -33,7 +42,7 @@ VibeClient.prototype.connect = function () {
     send(frame:Frame){
       if(frame.header.type!==FrameType.HANDSHAKE)throw new Error('Unexpected initial fixture request');
       if(initialMode==='held')return new Promise<Frame>(resolve=>{initialHandshake={frame,resolve};});
-      return Promise.resolve(Frame.create(FrameType.HANDSHAKE_ACK,frame.header.correlationId,new Uint8Array()));
+      return Promise.resolve(fixtureAck(frame));
     }
   });
   // Exercise the actual SDK handshake, not a synthetic 600 ms clock.
@@ -50,7 +59,13 @@ VibeClient.prototype.login = async function () {
   Object.assign(this, {
     authenticatedUserId: 'reader', authReady: true, sessionUsername:'reader', sessionToken:'fixture-initial',
     activeStorage: new VibeClientStorage(prefix,'reader'),
-    transport: { isOpen: () => transportOpen, send: () => true },
+    transport: { isOpen: () => transportOpen, send(frame:Frame) {
+      if(frame.header.type===FrameType.SUBSCRIBE && frame.payload.byteLength===46){
+        const view=new DataView(frame.payload.buffer,frame.payload.byteOffset,frame.payload.byteLength);
+        if(view.getUint16(28,false)===0x8001)selectedRefreshes.push(BufferUtil.readUUID(view,30).value);
+      }
+      return true;
+    } },
     send(frame: Frame) {
       if(frame.header.type===FrameType.AUTHENTICATE){
         const user='reader', token='fixture-resumed';
@@ -73,6 +88,7 @@ VibeClient.prototype.login = async function () {
 
 let seq = 0n;
 Object.assign(window, {
+  fixtureSelectedRefreshes(){return [...selectedRefreshes];},
   fixtureInitialEndpoints(){return [...initialEndpoints];},
   fixtureInitialCounts(){return {login:initialLoginCalls,register:initialRegisterCalls,closed:initialClosed};},
   fixtureInitialPending(){return !!initialHandshake;},

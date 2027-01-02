@@ -116,7 +116,8 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
                 15_000, // 15s heartbeat
                 ProtocolConstants.MAX_PAYLOAD_LENGTH,
                 System.currentTimeMillis(),
-                sessionSalt
+                sessionSalt,
+                payload.capabilities() & HandshakeAckPayload.CAP_SELECTED_REACTION_SNAPSHOT
         );
 
         conn.send(Frame.create(FrameType.HANDSHAKE_ACK, frame.correlationId(), ack.encode()));
@@ -246,7 +247,10 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
         }
 
         UserSession session = deliveryEngine.sessionRegistry().getSessionByConnectionId(conn.connectionId());
-        if (session != null && payload.limit() > 0) {
+        if (session == null) return;
+        if (payload.snapshotOnly()) {
+            deliveryEngine.replayReactionSnapshots(payload.conversationId(), session, payload.reactionParents());
+        } else if (payload.limit() > 0) {
             deliveryEngine.replayConversation(payload.conversationId(), payload.lastKnownSeq() + 1, payload.limit(), session, payload.reactionParents());
         }
     }

@@ -412,6 +412,20 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   ↩ Reply
                 </button>
 
+                <button
+                  disabled={!reactionOnline || !canReply(msg) || !client.canRefreshReactions}
+                  onClick={() => {
+                    if (!conversation) return;
+                    try { client.refreshReactions(conversation.conversationId, msg.messageId); }
+                    catch { setReactionError('Reaction refresh was not sent. Check the connection and try again.'); }
+                  }}
+                  title={client.canRefreshReactions ? 'Request current reactions' : 'Reaction refresh requires a supported live connection'}
+                  aria-label="Refresh reactions"
+                  style={{background:'transparent',border:'none',color:'var(--text-muted)',fontSize:11,padding:'0 4px'}}
+                >
+                  ↻
+                </button>
+
                 {/* Quick emoji reaction buttons */}
                 {QUICK_EMOJIS.slice(0, 3).map(emoji => (
                   <button

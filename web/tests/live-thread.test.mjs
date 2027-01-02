@@ -612,10 +612,40 @@ test('bounded unavailable reaction state preserves visible counts and prevents a
     await stale.waitFor({timeout:2000});
     assert.equal(await pill.count(),1);
     assert.equal(await pill.isDisabled(),true);
+    assert.equal(await page.getByRole('button',{name:'Refresh reactions'}).isDisabled(),true);
     await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,['friend'],31),[room,id]);
     await stale.waitFor({state:'detached'});
     assert.equal(await pill.isDisabled(),false);
     await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,[],30,true),[room,id]);
     assert.equal(await stale.count(),0);
   } finally {await browser?.close();await server.close();}
+});
+
+test('explicit selected reaction refresh preserves stale counts until authoritative reply',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen(); const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html?refresh=supported');
+    const room='00000000-0000-4000-8000-000000000002';
+    const id=await page.evaluate(room=>window.fixtureReceive(room,'selected cached parent'),room);
+    await page.getByText('selected cached parent',{exact:true}).waitFor();
+    await page.evaluate(([r,m])=>window.fixtureReceiveReaction(r,m,true,20),[room,id]);
+    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,[],30,true),[room,id]);
+    const stale=page.getByRole('status',{name:'Reaction state unavailable'});
+    await stale.waitFor();
+    const refresh=page.getByRole('button',{name:'Refresh reactions'});
+    assert.equal(await refresh.isDisabled(),false);
+    await refresh.click();
+    assert.deepEqual(await page.evaluate(()=>window.fixtureSelectedRefreshes()),[id]);
+    assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),1);
+    assert.equal(await stale.count(),1);
+    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,[],31),[room,id]);
+    await stale.waitFor({state:'detached'});
+    assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
+    await page.evaluate(()=>window.fixtureOffline());
+    assert.equal(await refresh.isDisabled(),true);
+  }finally{await browser?.close();await server.close();}
 });

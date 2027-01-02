@@ -1279,3 +1279,47 @@ test('unavailable snapshot marks retained reactions stale without acknowledging 
   receive.call(h.sdk, reactionSnapshotFrame(40n, [], false, true));
   assert.equal(row().reactionsUnavailable, false);
 });
+
+test('selected older parent refresh requires a negotiated capability and never replays messages', async () => {
+  installStorage();
+  const h=harness('alice');
+  const handshake=(h.sdk as unknown as {sendHandshake():void}).sendHandshake;
+  // Old server ACK has no granted capability, even though the client requests it.
+  h.setReply(async f=>Frame.create(FrameType.HANDSHAKE_ACK,f.header.correlationId,new Uint8Array(38)));
+  handshake.call(h.sdk); await tick();
+  await h.sdk.login('alice','synthetic');
+  reactionParent(h.sdk.storage);
+  const sent:Frame[]=[];
+  Object.assign(h.transport,{send(frame:Frame){sent.push(frame);return true;}});
+  assert.equal(h.sdk.canRefreshReactions,false);
+  assert.throws(()=>h.sdk.refreshReactions(conversation,reactionMessage));
+  assert.equal(sent.length,0);
+  h.setReply(async f=>{
+    const bytes=new Uint8Array(42);
+    const view=new DataView(bytes.buffer);
+    view.setUint16(20,16,false); view.setUint32(38,0x100,false);
+    return Frame.create(FrameType.HANDSHAKE_ACK,f.header.correlationId,bytes);
+  });
+  handshake.call(h.sdk); await tick();
+  assert.equal(h.sdk.canRefreshReactions,true);
+  for(let i=0;i<105;i++)h.sdk.storage.saveMessage({
+    messageId:'22222222-2222-4222-8222-'+i.toString(16).padStart(12,'0'),conversationId:conversation,
+    senderId:'alice',seqNumber:BigInt(11+i),content:'newer',timestamp:1,status:MessageDeliveryStatus.DELIVERED,
+  });
+  h.sdk.subscribe(conversation,120n);
+  const ordinary=new DataView(sent.at(-1)!.payload.buffer);
+  assert.equal(ordinary.getUint16(28,false),100);
+  assert.notEqual(BufferUtil.readUUID(ordinary,30).value,reactionMessage);
+  h.sdk.refreshReactions(conversation,reactionMessage);
+  const selected=sent.at(-1)!;
+  const view=new DataView(selected.payload.buffer,selected.payload.byteOffset,selected.payload.byteLength);
+  assert.equal(selected.header.type,FrameType.SUBSCRIBE);
+  assert.equal(view.byteLength,46);
+  assert.equal(view.getBigInt64(16,false),0n);
+  assert.equal(view.getUint32(24,false),0);
+  assert.equal(view.getUint16(28,false),0x8001);
+  assert.equal(BufferUtil.readUUID(view,30).value,reactionMessage);
+  assert.throws(()=>h.sdk.refreshReactions(conversation,'ffffffff-ffff-4fff-8fff-ffffffffffff'));
+  h.transport.open=false;
+  assert.throws(()=>h.sdk.refreshReactions(conversation,reactionMessage));
+});

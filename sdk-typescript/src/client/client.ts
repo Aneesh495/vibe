@@ -3,6 +3,8 @@ import { Frame } from '../protocol/frame.js';
 import {
   AuthResultPayload,
   BufferUtil,
+  CAP_SELECTED_REACTION_SNAPSHOT,
+  handshakeGrantedCapabilities,
   CommandPayload,
   CommandResultPayload,
   ConversationEventPayload,
@@ -67,12 +69,17 @@ export class VibeClient {
     return this.transport.isOpen() && this.handshakeGeneration===this.authGeneration;
   }
   public get isSessionAuthenticated(): boolean { return this.authReady && this.authenticatedUserId !== null; }
+  public get canRefreshReactions(): boolean {
+    return this.isTransportOpen && this.isSessionAuthenticated &&
+      (this.grantedCapabilities & CAP_SELECTED_REACTION_SNAPSHOT) !== 0;
+  }
   public get canReauthenticate(): boolean {
     return !this.authReady && !!this.authenticatedUserId && !!this.sessionUsername &&
       this.transport.isOpen() && this.handshakeGeneration===this.authGeneration &&
       this.resumeAttemptGeneration===null;
   }
   private authGeneration = 0;
+  private grantedCapabilities = 0;
   private authReady = false;
   private drainingGeneration: number | null = null;
   private drainPromise: Promise<void> | null = null;
@@ -148,6 +155,7 @@ export class VibeClient {
       // local account and exact outbox, but revoke permission to dispatch.
       this.authReady = false;
       this.authGeneration++;
+      this.grantedCapabilities=0;
       this.handshakeGeneration=null;
       this.handshakeFailureGeneration=null;
       this.resumeAttemptGeneration=null;
@@ -197,6 +205,7 @@ export class VibeClient {
 
   private sendHandshake(): void {
     const generation=this.authGeneration;
+    this.grantedCapabilities=0;
     this.handshakeGeneration=null;
     this.handshakeFailureGeneration=null;
     const cid = this.nextCorrelationId();
@@ -204,7 +213,7 @@ export class VibeClient {
       clientVersionNumber: 1,
       clientVersionString: this.config.clientVersion,
       deviceId: this.config.deviceId,
-      flags: 0,
+      flags: CAP_SELECTED_REACTION_SNAPSHOT,
     });
     const frame = Frame.create(FrameType.HANDSHAKE, cid, payload);
     this.send(frame, cid).then(ack => {
@@ -214,6 +223,7 @@ export class VibeClient {
         this.emit('handshakeFailed');
         return;
       }
+      this.grantedCapabilities=handshakeGrantedCapabilities(ack.payload) & CAP_SELECTED_REACTION_SNAPSHOT;
       this.handshakeGeneration=generation;
       this.emit('handshakeReady');
       this.emit('rawFrame', 'RX', 'HANDSHAKE_ACK', cid.toString(), ack.payload.length, 'Handshake accepted by server');
@@ -584,6 +594,19 @@ export class VibeClient {
     });
     const frame = Frame.create(FrameType.SUBSCRIBE, cid, payload);
     this.transport.send(frame);
+  }
+
+  public refreshReactions(conversationId: string, messageId: string): void {
+    if (!this.canRefreshReactions) throw new Error('Reaction refresh requires a negotiated live session');
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuid.test(conversationId) || !uuid.test(messageId) ||
+        !this.storage.getMessages(conversationId).some(row => row.messageId === messageId && row.seqNumber > 0n &&
+          [MessageDeliveryStatus.COMMITTED,MessageDeliveryStatus.DELIVERED,MessageDeliveryStatus.READ].includes(row.status)))
+      throw new Error('Reaction refresh requires a known committed message');
+    const payload = encodeSubscribe({conversationId, lastKnownSeq: 0n, limit: 0,
+      reactionParents: [messageId], snapshotOnly: true});
+    if (!this.transport.send(Frame.create(FrameType.SUBSCRIBE, this.nextCorrelationId(), payload)))
+      throw new Error('Reaction refresh could not be sent');
   }
 
   private resubscribeConversations(): void {
