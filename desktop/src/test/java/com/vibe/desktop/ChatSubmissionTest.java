@@ -173,11 +173,13 @@ class ChatSubmissionTest {
 
     private static void await(java.util.function.BooleanSupplier condition) throws Exception {
         long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(8);
-        while (!condition.getAsBoolean() && System.nanoTime()<end) {
-            SwingUtilities.invokeAndWait(() -> {});
+        var matched=new java.util.concurrent.atomic.AtomicBoolean();
+        do {
+            SwingUtilities.invokeAndWait(() -> matched.set(condition.getAsBoolean()));
+            if (matched.get()) return;
             Thread.sleep(20);
-        }
-        assertThat(condition.getAsBoolean()).isTrue();
+        } while (System.nanoTime()<end);
+        assertThat(matched.get()).isTrue();
     }
 
     private static void edit(VibeClient owner,java.util.UUID conv,java.util.UUID message,long correlation,
@@ -249,12 +251,15 @@ class ChatSubmissionTest {
                     assertThat(refresh).as("Desktop exposes a deliberate selected-message refresh").isNotNull();
                     SwingUtilities.invokeAndWait(() -> { messages.setSelectedIndex(0); refresh.doClick(); });
                     await(() -> labelContains(panel,"Message refreshed from server") &&
+                            state.getMessageListModel().size()==3 &&
                             state.getMessageListModel().getElementAt(0).content().equals("offline edited"));
-                    assertThat(state.getMessageListModel().getElementAt(1).messageId()).isEqualTo(unchanged);
+                    SwingUtilities.invokeAndWait(() ->
+                            assertThat(state.getMessageListModel().getElementAt(1).messageId()).isEqualTo(unchanged));
                     assertThat(reader.storage().getConversation(conv.conversationId()).orElseThrow().lastSeq()).isEqualTo(before);
                     SwingUtilities.invokeAndWait(() -> { messages.setSelectedIndex(1); refresh.doClick(); });
                     await(() -> labelContains(panel,"No authoritative update available"));
-                    assertThat(state.getMessageListModel().getElementAt(1).content()).isEqualTo("unchanged");
+                    SwingUtilities.invokeAndWait(() ->
+                            assertThat(state.getMessageListModel().getElementAt(1).content()).isEqualTo("unchanged"));
                     SwingUtilities.invokeAndWait(() -> {
                         messages.setSelectedIndex(2); refresh.doClick();
                         state.selectConversation(null);
@@ -265,10 +270,11 @@ class ChatSubmissionTest {
                             && System.nanoTime()<until) Thread.sleep(20);
                     assertThat(reader.storage().getMessages(conv.conversationId(),10,0).stream()
                             .anyMatch(row -> row.messageId().equals(switched) && row.content().equals("switch edited"))).isTrue();
-                    SwingUtilities.invokeAndWait(() -> {});
-                    assertThat(state.getSelectedConversation()).isNull();
-                    assertThat(state.getMessageListModel().size()).isZero();
-                    assertThat(labelContains(panel,"Message refreshed from server")).isFalse();
+                    SwingUtilities.invokeAndWait(() -> {
+                        assertThat(state.getSelectedConversation()).isNull();
+                        assertThat(state.getMessageListModel().size()).isZero();
+                        assertThat(labelContains(panel,"Message refreshed from server")).isFalse();
+                    });
                     assertThat(reader.storage().getConversation(conv.conversationId()).orElseThrow().lastSeq()).isEqualTo(before);
                 }
             }
