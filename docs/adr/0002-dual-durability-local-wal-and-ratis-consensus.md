@@ -39,3 +39,17 @@ flowchart LR
 - Positive: Clean separation of state machine semantics from physical persistence.
 - Positive: Identical domain tests run against both single-node WAL and multi-node Raft backends.
 - Tradeoff: Ratis cluster introduces inter-node network latency on commits compared to local group commit fsync.
+
+
+### Full state snapshots are not history pages
+
+A durable domain snapshot captures the complete committed message index
+for every conversation, including sends beyond any retrieval page size,
+sparse send sequences, deleted messages, and mutation metadata. The
+state machine captures records up to the same domain boundary used by
+apply/restore; the JSON writer serializes that same record image rather
+than implementing a separate capped history loop. This still materializes
+the full snapshot in memory; it is not a constant-memory streaming
+snapshot. A 100,001-send sparse history with a mutated reply at the tail
+and an independent conversation verifies both snapshot entry points and
+the restored tail.

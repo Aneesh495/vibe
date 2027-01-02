@@ -818,7 +818,7 @@ public final class DomainStateMachine {
         return idempotencyTracker;
     }
 
-    public SnapshotCodec.DomainSnapshot createSnapshot() {
+    public synchronized SnapshotCodec.DomainSnapshot createSnapshot() {
         List<User.UserSnapshot> userSnapshots = new ArrayList<>();
         allUsers().values().forEach(u -> userSnapshots.add(u.toSnapshot()));
 
@@ -827,8 +827,13 @@ public final class DomainStateMachine {
 
         List<Message.MessageSnapshot> messageSnapshots = new ArrayList<>();
         for (Conversation c : allConversations().values()) {
-            List<Message> msgs = getMessages(c.conversationId(), 1L, 100_000);
-            msgs.forEach(m -> messageSnapshots.add(m.toSnapshot()));
+            // A snapshot is a complete durable state image, not a paginated
+            // history response. Traverse the actual sparse send index under
+            // the same state-machine lock as apply/restore.
+            NavigableMap<Long, Message> sent = conversationMessages.get(c.conversationId());
+            if (sent != null) {
+                sent.tailMap(1L, true).values().forEach(m -> messageSnapshots.add(m.toSnapshot()));
+            }
         }
 
         return new SnapshotCodec.DomainSnapshot(
