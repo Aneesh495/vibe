@@ -473,6 +473,40 @@ class DomainStateMachineTest {
         assertThat(restored.getConversation(conv).currentSeq()).isEqualTo(1);
     }
 
+
+    @Test
+    void historicalProfileReceiptWithoutDigestCannotReplay() throws Exception {
+        registerTestUser("alice", "user-alice");
+        var profile = new UpdateProfileCommand(UUID.randomUUID(), 20L,
+                "user-alice", "dev", "old-profile", "first", "", "");
+        assertThat(stateMachine.apply(profile).isSuccess()).isTrue();
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var tree = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(stateMachine));
+        for (var record : tree.get("idempotencyRecords")) {
+            ((com.fasterxml.jackson.databind.node.ObjectNode) record).remove("semanticFingerprint");
+        }
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(tree)));
+        assertThat(restored.apply(profile).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(restored.getUserById("user-alice").displayName()).isEqualTo("first");
+        assertThat(restored.apply(new UpdateProfileCommand(UUID.randomUUID(), 21L,
+                "user-alice", "dev", "new-profile", "second", "", "")).isSuccess()).isTrue();
+        assertThat(restored.getUserById("user-alice").displayName()).isEqualTo("second");
+    }
+
+    @Test
+    void malformedDirectStringCannotAliasCanonicalReplacementByte() {
+        registerTestUser("alice", "user-alice");
+        String malformed = new String(new char[]{(char)0xd800});
+        var bad = new UpdateProfileCommand(UUID.randomUUID(), 20L,
+                "user-alice", "dev", "text-validity", malformed, "", "");
+        assertThat(stateMachine.apply(bad).errorCode()).isEqualTo(ErrorCode.DOMAIN_INVALID_INPUT);
+        var good = new UpdateProfileCommand(UUID.randomUUID(), 21L,
+                "user-alice", "dev", "text-validity", "?", "", "");
+        assertThat(stateMachine.apply(good).isSuccess()).isTrue();
+        assertThat(stateMachine.getUserById("user-alice").displayName()).isEqualTo("?");
+    }
+
     private void createReplyGroup(UUID conv) {
         assertThat(stateMachine.apply(new CreateConversationCommand(
                 UUID.randomUUID(), 10L, "user-reply", "device", "create-" + conv,
