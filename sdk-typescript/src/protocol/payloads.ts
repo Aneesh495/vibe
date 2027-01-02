@@ -175,15 +175,22 @@ export interface SubscribePayload {
   conversationId: string;
   lastKnownSeq: bigint;
   limit: number;
+  reactionParents?: string[];
 }
 
 export function encodeSubscribe(s: SubscribePayload): Uint8Array {
-  const buf = new ArrayBuffer(16 + 8 + 4);
+  const parents = s.reactionParents;
+  if (parents && parents.length > 100) throw new Error('Too many reaction parents');
+  const buf = new ArrayBuffer(28 + (parents ? 2 + 16 * parents.length : 0));
   const view = new DataView(buf);
   let offset = BufferUtil.writeUUID(view, 0, s.conversationId);
   view.setBigInt64(offset, s.lastKnownSeq, false);
   offset += 8;
-  view.setUint32(offset, s.limit, false);
+  view.setUint32(offset, s.limit, false); offset += 4;
+  if (parents) {
+    view.setUint16(offset, parents.length, false); offset += 2;
+    for (const id of parents) offset = BufferUtil.writeUUID(view, offset, id);
+  }
   return new Uint8Array(buf);
 }
 
@@ -224,6 +231,38 @@ export function decodeReactionBody(bytes: Uint8Array): {messageId: string; emoji
   const emoji = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true})
     .decode(new Uint8Array(view.buffer, 18, length));
   return {messageId, emoji};
+}
+
+/** A complete reaction set at the envelope's conversation watermark. */
+export function decodeReactionSnapshotBody(bytes: Uint8Array): {
+  messageId: string; complete: boolean; actors: [string,string][];
+} {
+  if (bytes.length < 19 || bytes.length > 65536) throw new Error('Invalid reaction snapshot size');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const messageId = BufferUtil.readUUID(view, 0).value;
+  const status = view.getUint8(16);
+  const count = view.getUint16(17, false);
+  if (count > 256 || status > 1 || (status === 1 && count !== 0))
+    throw new Error('Invalid reaction snapshot header');
+  let at = 19;
+  const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+  const read = () => {
+    const len = view.getUint16(at, false); at += 2;
+    if (!len || at + len > bytes.length) throw new Error('Invalid reaction snapshot string');
+    const value = utf8.decode(bytes.subarray(at, at + len)); at += len;
+    return value;
+  };
+  const actors: [string,string][] = [];
+  const keys = new Set<string>();
+  for (let i = 0; i < count; i++) {
+    const emoji = read(), userId = read();
+    const key = JSON.stringify([emoji,userId]);
+    if (keys.has(key)) throw new Error('Duplicate reaction actor');
+    keys.add(key);
+    actors.push([emoji,userId]);
+  }
+  if (at !== bytes.length) throw new Error('Trailing reaction snapshot bytes');
+  return {messageId, complete: status === 0, actors};
 }
 
 // Inner MESSAGE_SENT event body, matching the Java domain event codec.

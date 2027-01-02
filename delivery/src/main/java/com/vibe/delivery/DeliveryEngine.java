@@ -15,6 +15,8 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.nio.ByteBuffer;
 import java.util.List;
+import java.util.LinkedHashSet;
+import com.vibe.protocol.payload.PayloadCodecUtil;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -147,10 +149,17 @@ public final class DeliveryEngine implements Closeable {
      * Replays committed messages for a reconnecting client resuming from a cursor.
      */
     public void replayConversation(UUID conversationId, long fromSeq, int limit, UserSession session) {
+        replayConversation(conversationId, fromSeq, limit, session, null);
+    }
+
+    public void replayConversation(UUID conversationId, long fromSeq, int limit, UserSession session,
+                                   List<UUID> knownReactionParents) {
         Objects.requireNonNull(conversationId, "conversationId must not be null");
         Objects.requireNonNull(session, "session must not be null");
-
-        List<Message> messages = stateMachine.getMessages(conversationId, fromSeq, limit);
+        if (knownReactionParents != null && knownReactionParents.size() > 100)
+            throw new IllegalArgumentException("Too many reaction parents");
+        List<Message> messages = stateMachine.getMessages(conversationId, fromSeq,
+                knownReactionParents == null ? limit : Math.min(limit, 100));
         log.info("Replaying {} committed messages for conversation {} from seq {} to user {}",
                 messages.size(), conversationId, fromSeq, session.userId());
 
@@ -170,6 +179,30 @@ public final class DeliveryEngine implements Closeable {
             Frame frame = toWireFrame(event);
             session.tryEnqueue(frame, true, metrics);
             session.updateCursor(conversationId, msg.seq());
+        }
+        if (knownReactionParents != null) {
+            var parents = new LinkedHashSet<>(knownReactionParents);
+            messages.forEach(m -> parents.add(m.messageId()));
+            for (var snapshot : stateMachine.reactionSnapshots(conversationId, session.userId(), parents)) {
+                int size = 19;
+                for (var actor : snapshot.actors()) {
+                    size += PayloadCodecUtil.stringByteLength(actor.emoji());
+                    size += PayloadCodecUtil.stringByteLength(actor.userId());
+                }
+                ByteBuffer body = ByteBuffer.allocate(size);
+                PayloadCodecUtil.writeUUID(body, snapshot.messageId());
+                body.put((byte) (snapshot.complete() ? 0 : 1));
+                body.putShort((short) snapshot.actors().size());
+                for (var actor : snapshot.actors()) {
+                    PayloadCodecUtil.writeString(body, actor.emoji());
+                    PayloadCodecUtil.writeString(body, actor.userId());
+                }
+                var payload = new ConversationEventPayload(conversationId, snapshot.watermark(),
+                        UUID.randomUUID(), ConversationEventPayload.EVENT_REACTION_SNAPSHOT,
+                        "", System.currentTimeMillis(), body.array());
+                // Snapshot watermark is not a message/event delivery cursor.
+                session.tryEnqueue(Frame.create(FrameType.CONVERSATION_EVENT, 0L, payload.encode()), true, metrics);
+            }
         }
     }
 

@@ -1192,3 +1192,62 @@ test('reaction object keys are isolated and conflicting equal versions cannot ch
   assert.equal(storage.applyReaction(conversation, reactionMessage, '__proto__', 'alice', 12n, false), false);
   assert.deepEqual(storage.getMessages(conversation)[0].reactions?.['__proto__'], ['alice']);
 });
+
+function reactionSnapshotFrame(seq: bigint, actors: [string,string][], malformed = false) {
+  const payload = new Uint8Array(19 + actors.reduce((n,[emoji,user]) =>
+    n + BufferUtil.stringByteLength(emoji) + BufferUtil.stringByteLength(user), 0) + (malformed ? 1 : 0));
+  const body = new DataView(payload.buffer);
+  let at = BufferUtil.writeUUID(body, 0, reactionMessage);
+  body.setUint8(at++, 0);
+  body.setUint16(at, actors.length, false); at += 2;
+  for (const [emoji,user] of actors) {
+    at = BufferUtil.writeString(body, at, emoji);
+    at = BufferUtil.writeString(body, at, user);
+  }
+  const outer = new DataView(new ArrayBuffer(16 + 8 + 16 + 2 + 2 + 8 + BufferUtil.bytesLength(payload)));
+  at = BufferUtil.writeUUID(outer, 0, conversation);
+  outer.setBigInt64(at, seq, false); at += 8;
+  at = BufferUtil.writeUUID(outer, at, 'dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+  outer.setUint16(at, 10, false); at += 2;
+  at = BufferUtil.writeString(outer, at, '');
+  outer.setBigInt64(at, 1234n, false);
+  BufferUtil.writeBytes(outer, at + 8, payload);
+  return Frame.create(FrameType.CONVERSATION_EVENT, 0n, new Uint8Array(outer.buffer));
+}
+
+test('resubscribe explicitly requests reaction state for cached parent before cursor', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  reactionParent(h.sdk.storage);
+  const frames: Frame[] = [];
+  Object.assign(h.transport, {send(frame: Frame) {frames.push(frame); return true;}});
+  h.sdk.subscribe(conversation, 30n);
+  const frame = frames.find(f => f.header.type === FrameType.SUBSCRIBE)!;
+  const view = new DataView(frame.payload.buffer, frame.payload.byteOffset, frame.payload.byteLength);
+  assert.equal(view.byteLength, 46);
+  assert.equal(view.getUint16(28, false), 1);
+  assert.equal(BufferUtil.readUUID(view, 30).value, reactionMessage);
+});
+
+test('authoritative snapshot repairs missed removal and addition without reverting newer live events', async () => {
+  installStorage();
+  const h = harness('alice');
+  await h.sdk.login('alice', 'synthetic');
+  reactionParent(h.sdk.storage);
+  const receive = (h.sdk as unknown as {handleIncomingFrame(f: Frame): void}).handleIncomingFrame;
+  const row = () => h.sdk.storage.getMessages(conversation)[0];
+  const acks: Frame[] = [];
+  Object.assign(h.transport, {send(frame: Frame) {acks.push(frame); return true;}});
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 20n, 'bob'));
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_REMOVED, 31n, 'carol'));
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 32n, 'dave'));
+  const before = acks.length;
+  receive.call(h.sdk, reactionSnapshotFrame(30n, [[reactionEmoji,'alice'],[reactionEmoji,'carol']]));
+  assert.deepEqual([...row().reactions?.[reactionEmoji] ?? []].sort(), ['alice','dave']);
+  assert.equal(acks.length, before);
+  receive.call(h.sdk, reactionFrame(EventType.REACTION_ADDED, 25n, 'bob'));
+  receive.call(h.sdk, reactionSnapshotFrame(29n, [[reactionEmoji,'bob']]));
+  receive.call(h.sdk, reactionSnapshotFrame(33n, [[reactionEmoji,'bob']], true));
+  assert.deepEqual([...row().reactions?.[reactionEmoji] ?? []].sort(), ['alice','dave']);
+});

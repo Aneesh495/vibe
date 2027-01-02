@@ -132,4 +132,31 @@ class PayloadCodecTest {
         assertThat(decoded.resolveErrorCode()).isEqualTo(ErrorCode.DOMAIN_USER_BLOCKED);
         assertThat(decoded.message()).isEqualTo("Cannot contact user");
     }
+    @Test
+    void extendedSubscribePreservesKnownParentIds() {
+        var conv = UUID.randomUUID();
+        var parent = UUID.randomUUID();
+        var raw = ByteBuffer.allocate(46);
+        PayloadCodecUtil.writeUUID(raw, conv);
+        raw.putLong(20).putInt(100).putShort((short) 1);
+        PayloadCodecUtil.writeUUID(raw, parent);
+        raw.flip();
+        var decoded = SubscribePayload.decode(raw.duplicate());
+        assertThat(decoded.encode()).isEqualTo(raw);
+    }
+    @Test
+    void legacyAndMalformedSubscribeExtensionsAreDistinguished() {
+        var conv = UUID.randomUUID();
+        var legacy = new SubscribePayload(conv, 4, 10).encode();
+        assertThat(legacy.remaining()).isEqualTo(28);
+        assertThat(SubscribePayload.decode(legacy).reactionParents()).isNull();
+        var optedIn = new SubscribePayload(conv, 4, 10, java.util.List.of()).encode();
+        assertThat(optedIn.remaining()).isEqualTo(30);
+        assertThat(SubscribePayload.decode(optedIn).reactionParents()).isEmpty();
+        var shortParent = ByteBuffer.allocate(30);
+        PayloadCodecUtil.writeUUID(shortParent, conv);
+        shortParent.putLong(4).putInt(10).putShort((short) 1).flip();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> SubscribePayload.decode(shortParent))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

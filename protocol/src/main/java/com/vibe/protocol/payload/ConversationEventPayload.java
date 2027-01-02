@@ -26,6 +26,7 @@ public record ConversationEventPayload(
     public static final short EVENT_MEMBER_LEFT = 0x0007;
     public static final short EVENT_TYPING = 0x0008;
     public static final short EVENT_PRESENCE = 0x0009;
+    public static final short EVENT_REACTION_SNAPSHOT = 0x000A;
 
     public ConversationEventPayload {
         Objects.requireNonNull(conversationId, "conversationId must not be null");

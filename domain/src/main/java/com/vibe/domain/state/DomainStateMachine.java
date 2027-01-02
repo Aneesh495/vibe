@@ -610,6 +610,49 @@ public final class DomainStateMachine {
         return result;
     }
 
+    public record ReactionActor(String emoji, String userId) {}
+    public record ReactionSnapshot(UUID messageId, long watermark,
+                                   boolean complete, List<ReactionActor> actors) {}
+
+    /**
+     * Capture the reaction state and its conversation high-water mark under
+     * the same monitor as committed mutations. An oversize state is never
+     * represented as a truncated authoritative set.
+     */
+    public synchronized List<ReactionSnapshot> reactionSnapshots(
+            UUID convId, String userId, Collection<UUID> parents) {
+        Conversation conversation = conversations.get(convId);
+        if (conversation == null || !conversation.isMember(userId)) return List.of();
+        if (parents.size() > 200) throw new IllegalArgumentException("Too many reaction parents");
+        long watermark = conversation.currentSeq();
+        var snapshots = new ArrayList<ReactionSnapshot>();
+        for (UUID parent : new LinkedHashSet<>(parents)) {
+            Message m = messagesById.get(parent);
+            if (m == null || !convId.equals(m.conversationId())) continue;
+            var actors = new ArrayList<ReactionActor>();
+            int bytes = 19;
+            boolean complete = true;
+            outer: for (var reaction : m.reactions().entrySet()) {
+                for (String actor : reaction.getValue()) {
+                    int e = reaction.getKey().getBytes(StandardCharsets.UTF_8).length;
+                    int u = actor.getBytes(StandardCharsets.UTF_8).length;
+                    if (actors.size() == 256 || e > 65535 || u > 65535 ||
+                            bytes + 4 + e + u > 65536) {
+                        complete = false;
+                        break outer;
+                    }
+                    bytes += 4 + e + u;
+                    actors.add(new ReactionActor(reaction.getKey(), actor));
+                }
+            }
+            if (complete) actors.sort(Comparator.comparing(ReactionActor::emoji)
+                    .thenComparing(ReactionActor::userId));
+            snapshots.add(new ReactionSnapshot(parent, watermark, complete,
+                    complete ? List.copyOf(actors) : List.of()));
+        }
+        return List.copyOf(snapshots);
+    }
+
     public SocialGraph socialGraph() {
         return socialGraph;
     }

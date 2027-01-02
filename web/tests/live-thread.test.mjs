@@ -566,3 +566,29 @@ test('a pending reaction stays scoped to its original conversation',async()=>{
     assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
   }finally{await browser?.close();await server.close();}
 });
+
+test('reaction snapshot repairs an open cached thread and retains a newer local removal',async()=>{
+  const server=await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+  let browser;
+  try{
+    await server.listen(); const {port}=server.httpServer.address();
+    browser=await chromium.launch();
+    const page=await browser.newPage();
+    await signInAndOpenActual(page,'http://127.0.0.1:'+port+'/tests/live-thread.html');
+    const room='00000000-0000-4000-8000-000000000002';
+    const id=await page.evaluate(room=>window.fixtureReceive(room,'cached parent'),room);
+    await page.getByText('cached parent',{exact:true}).waitFor();
+    await page.evaluate(([r,m])=>window.fixtureReceiveReaction(r,m,true,20),[room,id]);
+    await page.getByTitle('Reaction 👍 (1)').waitFor();
+    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,[],25),[room,id]);
+    await page.getByTitle('Reaction 👍 (1)').waitFor({state:'detached'});
+    await page.evaluate(([r,m])=>window.fixtureReceiveReaction(r,m,true,23),[room,id]);
+    assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
+    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,['friend'],30),[room,id]);
+    await page.getByTitle('Reaction 👍 (1)').waitFor();
+    await page.evaluate(([r,m])=>window.fixtureReceiveReaction(r,m,false,32),[room,id]);
+    await page.getByTitle('Reaction 👍 (1)').waitFor({state:'detached'});
+    await page.evaluate(([r,m])=>window.fixtureReceiveReactionSnapshot(r,m,['friend'],31),[room,id]);
+    assert.equal(await page.getByTitle('Reaction 👍 (1)').count(),0);
+  }finally{await browser?.close();await server.close();}
+});

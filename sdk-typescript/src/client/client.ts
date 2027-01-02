@@ -11,6 +11,7 @@ import {
   decodeConversationEvent,
   decodeMessageSentBody,
   decodeReactionBody,
+  decodeReactionSnapshotBody,
   decodeError,
   encodeAcknowledge,
   encodeAuthenticate,
@@ -576,6 +577,9 @@ export class VibeClient {
       conversationId,
       lastKnownSeq: lastSeq,
       limit: 100,
+      reactionParents: this.storage.getMessages(conversationId)
+        .filter(row => row.seqNumber > 0n && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.messageId))
+        .slice(-100).map(row => row.messageId),
     });
     const frame = Frame.create(FrameType.SUBSCRIBE, cid, payload);
     this.transport.send(frame);
@@ -641,6 +645,25 @@ export class VibeClient {
           this.transport.send(Frame.create(FrameType.ACKNOWLEDGE, ackCid, ackPayload));
 
           this.emit('message', event, content);
+        } else if (event.eventType === EventType.REACTION_SNAPSHOT) {
+          let body: ReturnType<typeof decodeReactionSnapshotBody>;
+          try { body = decodeReactionSnapshotBody(event.payload); } catch { break; }
+          if (event.senderUserId !== '' || !body.complete) break;
+          const before = this.storage.getMessages(event.conversationId)
+            .find(row => row.messageId === body.messageId)?.reactions ?? {};
+          if (!this.storage.applyReactionSnapshot(event.conversationId, body.messageId,
+              event.seqNumber, body.actors)) break;
+          const after = this.storage.getMessages(event.conversationId)
+            .find(row => row.messageId === body.messageId)?.reactions ?? {};
+          for (const emoji of new Set([...Object.keys(before),...Object.keys(after)])) {
+            const previous = new Set(Object.prototype.hasOwnProperty.call(before,emoji) ? before[emoji] : []);
+            const current = new Set(Object.prototype.hasOwnProperty.call(after,emoji) ? after[emoji] : []);
+            for (const user of previous) if (!current.has(user))
+              this.emit('reaction',event.conversationId,body.messageId,emoji,user,false);
+            for (const user of current) if (!previous.has(user))
+              this.emit('reaction',event.conversationId,body.messageId,emoji,user,true);
+          }
+          // Never acknowledge unrelated messages or mutations at the watermark.
         } else if (event.eventType === EventType.REACTION_ADDED || event.eventType === EventType.REACTION_REMOVED) {
           let body: ReturnType<typeof decodeReactionBody>;
           try { body = decodeReactionBody(event.payload); } catch { break; }
