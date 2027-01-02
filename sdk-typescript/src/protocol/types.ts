@@ -107,4 +107,5 @@ export enum EventType {
   MEMBER_LEFT = 0x0007,
   TYPING = 0x0008,
   PRESENCE = 0x0009,
+  REACTION_SNAPSHOT = 0x000A,
 }

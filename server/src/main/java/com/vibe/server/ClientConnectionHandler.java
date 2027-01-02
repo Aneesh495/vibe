@@ -247,7 +247,7 @@ public final class ClientConnectionHandler implements FrameHandler, ConnectionLi
 
         UserSession session = deliveryEngine.sessionRegistry().getSessionByConnectionId(conn.connectionId());
         if (session != null && payload.limit() > 0) {
-            deliveryEngine.replayConversation(payload.conversationId(), payload.lastKnownSeq() + 1, payload.limit(), session);
+            deliveryEngine.replayConversation(payload.conversationId(), payload.lastKnownSeq() + 1, payload.limit(), session, payload.reactionParents());
         }
     }
 

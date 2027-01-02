@@ -1,6 +1,10 @@
 package com.vibe.delivery;
 
 import com.vibe.domain.command.CreateConversationCommand;
+import com.vibe.domain.command.AddReactionCommand;
+import com.vibe.domain.command.RemoveReactionCommand;
+import com.vibe.protocol.payload.PayloadCodecUtil;
+import java.nio.ByteBuffer;
 import com.vibe.domain.command.RegisterUserCommand;
 import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
@@ -316,5 +320,55 @@ class DeliveryEngineTest {
                     java.nio.ByteBuffer.wrap(payload.payload()));
             assertThat(message.replyToMessageId()).isEqualTo(parent);
         }
+    }
+    @Test
+    void reconnectSendsAuthoritativeReactionStateForCachedParentWithoutAdvancingCursor() throws Exception {
+        UUID convId = UUID.randomUUID();
+        UUID parent = UUID.randomUUID();
+        for (String user : List.of("alice","bob","carol")) {
+            assertThat(stateMachine.apply(new RegisterUserCommand(UUID.randomUUID(), 1L,
+                    user, "dev", "reg", user, "h", user, "", "")).isSuccess()).isTrue();
+        }
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(), 2L,
+                "alice", "dev", "create", convId, ConversationType.GROUP, "Notes",
+                List.of("alice","bob","carol"))).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new SendMessageCommand(UUID.randomUUID(), 3L,
+                "alice", "dev", "send", parent, convId, "Parent", null)).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new AddReactionCommand(UUID.randomUUID(), 4L,
+                "bob", "dev", "add", parent, convId, "yes")).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new RemoveReactionCommand(UUID.randomUUID(), 5L,
+                "bob", "dev", "remove", parent, convId, "yes")).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(new AddReactionCommand(UUID.randomUUID(), 6L,
+                "carol", "dev", "add", parent, convId, "yes")).isSuccess()).isTrue();
+        long watermark = stateMachine.getConversation(convId).currentSeq();
+        MockTransportConnection conn = new MockTransportConnection();
+        UserSession session = new UserSession("alice", "dev", conn);
+        engine.replayConversation(convId, watermark + 1, 100, session,
+                List.of(parent, UUID.randomUUID(), parent));
+        Frame frame = conn.pollFrame(1, TimeUnit.SECONDS);
+        assertThat(frame).isNotNull();
+        var event = ConversationEventPayload.decode(frame.payload().duplicate());
+        assertThat(event.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_SNAPSHOT);
+        assertThat(event.seqNumber()).isEqualTo(watermark);
+        assertThat(event.senderUserId()).isEmpty();
+        var body = ByteBuffer.wrap(event.payload());
+        assertThat(PayloadCodecUtil.readUUID(body)).isEqualTo(parent);
+        assertThat(body.get()).isZero();
+        assertThat(body.getShort()).isEqualTo((short) 1);
+        assertThat(PayloadCodecUtil.readString(body)).isEqualTo("yes");
+        assertThat(PayloadCodecUtil.readString(body)).isEqualTo("carol");
+        assertThat(body.hasRemaining()).isFalse();
+        assertThat(conn.pollFrame(100, TimeUnit.MILLISECONDS)).isNull();
+        // An explicit empty set after a second removal is also authoritative.
+        assertThat(stateMachine.apply(new RemoveReactionCommand(UUID.randomUUID(), 7L,
+                "carol", "dev", "remove", parent, convId, "yes")).isSuccess()).isTrue();
+        engine.replayConversation(convId, watermark + 1, 100, session, List.of(parent));
+        var empty = ConversationEventPayload.decode(conn.pollFrame(1, TimeUnit.SECONDS).payload().duplicate());
+        var emptyBody = ByteBuffer.wrap(empty.payload());
+        assertThat(PayloadCodecUtil.readUUID(emptyBody)).isEqualTo(parent);
+        assertThat(emptyBody.get()).isZero();
+        assertThat(emptyBody.getShort()).isZero();
+        assertThat(emptyBody.hasRemaining()).isFalse();
+        assertThat(stateMachine.reactionSnapshots(convId, "outsider", List.of(parent))).isEmpty();
     }
 }

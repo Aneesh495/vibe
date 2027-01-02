@@ -104,6 +104,7 @@ export class VibeClientStorage {
   // Version each user's individual reaction, including removal tombstones.
   // The map is scoped to this account's in-memory message cache.
   private reactionVersions = new Map<string, {seq: bigint; present: boolean}>();
+  private reactionWatermarks = new Map<string, bigint>();
   private conversations = new Map<string, StoredConversation>();
   private messages = new Map<string, StoredMessage[]>();
   private outbox: OutboxItem[] = [];
@@ -384,6 +385,8 @@ export class VibeClientStorage {
     if (index < 0) return false;
     const message = list[index];
     if (message.seqNumber <= 0n || seq <= message.seqNumber) return false;
+    const watermark = this.reactionWatermarks.get(JSON.stringify([conversationId,messageId]));
+    if (watermark !== undefined && seq <= watermark) return true;
     const key = JSON.stringify([conversationId, messageId, emoji, userId]);
     const previous = this.reactionVersions.get(key);
     if (previous && seq < previous.seq) return true; // known old event
@@ -395,6 +398,45 @@ export class VibeClientStorage {
     if (present) users.add(userId); else users.delete(userId);
     if (users.size) reactions.set(emoji, [...users]); else reactions.delete(emoji);
     list[index] = {...message, reactions: Object.fromEntries(reactions)};
+    return true;
+  }
+
+  public applyReactionSnapshot(conversationId: string, messageId: string, watermark: bigint,
+      actors: [string,string][]): boolean {
+    const list = this.messages.get(conversationId);
+    const index = list?.findIndex(m => m.messageId === messageId) ?? -1;
+    if (!list || index < 0) return false;
+    const message = list[index];
+    const parentKey = JSON.stringify([conversationId,messageId]);
+    const previousWatermark = this.reactionWatermarks.get(parentKey);
+    if (message.seqNumber <= 0n || watermark < message.seqNumber ||
+        (previousWatermark !== undefined && watermark <= previousWatermark)) return false;
+
+    const current = new Map(Object.entries(message.reactions ?? {}).map(([e,u]) => [e,new Set(u)]));
+    const desired = new Map<string, Set<string>>();
+    for (const [emoji,user] of actors) {
+      if (!desired.has(emoji)) desired.set(emoji,new Set());
+      desired.get(emoji)!.add(user);
+    }
+    // For every actor present on either side, retain a more recent live
+    // mutation (including a removal tombstone) instead of stale snapshot data.
+    for (const emoji of new Set([...current.keys(), ...desired.keys()])) {
+      const before = current.get(emoji) ?? new Set<string>();
+      const after = desired.get(emoji) ?? new Set<string>();
+      for (const user of new Set([...before,...after])) {
+        const key = JSON.stringify([conversationId,messageId,emoji,user]);
+        const version = this.reactionVersions.get(key);
+        if (version && version.seq > watermark) {
+          if (before.has(user)) after.add(user); else after.delete(user);
+        } else {
+          this.reactionVersions.delete(key);
+        }
+      }
+      if (after.size) desired.set(emoji,after); else desired.delete(emoji);
+    }
+    this.reactionWatermarks.set(parentKey,watermark);
+    list[index] = {...message, reactions: Object.fromEntries(
+      [...desired].map(([emoji,users]) => [emoji,[...users]]))};
     return true;
   }
 
