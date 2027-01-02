@@ -411,6 +411,102 @@ class DomainStateMachineTest {
         assertThat(restored.apply(replyCommand("new", UUID.randomUUID(), conv, null)).assignedSeq()).isEqualTo(2);
     }
 
+
+    @Test
+    void socialVerbsCannotReplayAnotherOperationUnderSameKey() {
+        registerTestUser("alice", "user-alice");
+        registerTestUser("bob", "user-bob");
+        var friend = new FriendUserCommand(UUID.randomUUID(), 20L,
+                "user-alice", "dev", "social", "user-bob");
+        var unfriend = new UnfriendUserCommand(UUID.randomUUID(), 21L,
+                "user-alice", "dev", "social", "user-bob");
+        assertThat(friend.contentHash()).isEqualTo(unfriend.contentHash());
+        assertThat(stateMachine.apply(friend).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(unfriend).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(stateMachine.socialGraph().isFriend("user-alice", "user-bob")).isTrue();
+        assertThat(stateMachine.apply(new FriendUserCommand(UUID.randomUUID(), 99L,
+                "user-alice", "dev", "social", "user-bob")).isSuccess()).isTrue();
+    }
+
+    @Test
+    void collidingProfileTextCannotReplayAnotherUpdate() {
+        registerTestUser("alice", "user-alice");
+        var one = new UpdateProfileCommand(UUID.randomUUID(), 20L,
+                "user-alice", "dev", "profile", "Aa", "", "");
+        var other = new UpdateProfileCommand(UUID.randomUUID(), 21L,
+                "user-alice", "dev", "profile", "BB", "", "");
+        assertThat(one.contentHash()).isEqualTo(other.contentHash());
+        assertThat(stateMachine.apply(one).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(other).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(stateMachine.getUserById("user-alice").displayName()).isEqualTo("Aa");
+    }
+
+    @Test
+    void registrationRetryMustBindOriginalPasswordHash() {
+        var one = new RegisterUserCommand(UUID.randomUUID(), 20L,
+                "user-registered", "dev", "register", "register-user",
+                passwordHasher.hash("first"), "User", "", "");
+        var other = new RegisterUserCommand(UUID.randomUUID(), 21L,
+                "user-registered", "dev", "register", "register-user",
+                passwordHasher.hash("second"), "User", "", "");
+        assertThat(one.contentHash()).isEqualTo(other.contentHash());
+        assertThat(stateMachine.apply(one).isSuccess()).isTrue();
+        assertThat(stateMachine.apply(other).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(stateMachine.getUserById("user-registered").passwordHash()).isEqualTo(one.passwordHash());
+    }
+
+    @Test
+    void durableDigestNotProcessLocalHashOwnsRestoredReceipt() throws Exception {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = UUID.randomUUID(), message = UUID.randomUUID();
+        createReplyGroup(conv);
+        var original = replyCommand("diagnostic-hash", message, conv, null);
+        assertThat(stateMachine.apply(original).assignedSeq()).isEqualTo(1);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var tree = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(stateMachine));
+        for (var rec : tree.get("idempotencyRecords")) {
+            ((com.fasterxml.jackson.databind.node.ObjectNode)rec).put("contentHash", 123456789);
+        }
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(tree)));
+        assertThat(restored.apply(original).assignedSeq()).isEqualTo(1);
+        assertThat(restored.getConversation(conv).currentSeq()).isEqualTo(1);
+    }
+
+
+    @Test
+    void historicalProfileReceiptWithoutDigestCannotReplay() throws Exception {
+        registerTestUser("alice", "user-alice");
+        var profile = new UpdateProfileCommand(UUID.randomUUID(), 20L,
+                "user-alice", "dev", "old-profile", "first", "", "");
+        assertThat(stateMachine.apply(profile).isSuccess()).isTrue();
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var tree = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(stateMachine));
+        for (var record : tree.get("idempotencyRecords")) {
+            ((com.fasterxml.jackson.databind.node.ObjectNode) record).remove("semanticFingerprint");
+        }
+        var restored = new DomainStateMachine();
+        restored.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(tree)));
+        assertThat(restored.apply(profile).errorCode()).isEqualTo(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT);
+        assertThat(restored.getUserById("user-alice").displayName()).isEqualTo("first");
+        assertThat(restored.apply(new UpdateProfileCommand(UUID.randomUUID(), 21L,
+                "user-alice", "dev", "new-profile", "second", "", "")).isSuccess()).isTrue();
+        assertThat(restored.getUserById("user-alice").displayName()).isEqualTo("second");
+    }
+
+    @Test
+    void malformedDirectStringCannotAliasCanonicalReplacementByte() {
+        registerTestUser("alice", "user-alice");
+        String malformed = new String(new char[]{(char)0xd800});
+        var bad = new UpdateProfileCommand(UUID.randomUUID(), 20L,
+                "user-alice", "dev", "text-validity", malformed, "", "");
+        assertThat(stateMachine.apply(bad).errorCode()).isEqualTo(ErrorCode.DOMAIN_INVALID_INPUT);
+        var good = new UpdateProfileCommand(UUID.randomUUID(), 21L,
+                "user-alice", "dev", "text-validity", "?", "", "");
+        assertThat(stateMachine.apply(good).isSuccess()).isTrue();
+        assertThat(stateMachine.getUserById("user-alice").displayName()).isEqualTo("?");
+    }
+
     private void createReplyGroup(UUID conv) {
         assertThat(stateMachine.apply(new CreateConversationCommand(
                 UUID.randomUUID(), 10L, "user-reply", "device", "create-" + conv,

@@ -19,6 +19,11 @@ public final class PayloadCodecUtil {
             return;
         }
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        // Java's default encoder replaces an unpaired surrogate with '?',
+        // which would give different direct command values the same body.
+        if (!value.equals(new String(bytes, StandardCharsets.UTF_8))) {
+            throw new IllegalArgumentException("String is not valid UTF-8 text");
+        }
         if (bytes.length > 65535) {
             throw new IllegalArgumentException("String exceeds maximum 65535 UTF-8 bytes: " + bytes.length);
         }

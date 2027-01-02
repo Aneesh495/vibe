@@ -76,17 +76,9 @@ public final class DomainStateMachine {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT,
                     "Command cannot be encoded for semantic identity");
         }
-        IdempotencyTracker.CheckResult check = idempotencyTracker.check(key, command.contentHash());
+        IdempotencyTracker.CheckResult check = idempotencyTracker.checkSemantic(key, semanticFingerprint);
         if (check.status() == IdempotencyTracker.Status.IDEMPOTENT_REPLAY) {
             IdempotencyRecord rec = check.record();
-            // A 32-bit historical hash is only a lookup hint. For selected
-            // message and reaction commands require the durable semantic
-            // digest. Old selected records with no proof fail closed.
-            if ((semanticFingerprint != null || rec.semanticFingerprint() != null) &&
-                    !Objects.equals(semanticFingerprint, rec.semanticFingerprint())) {
-                return CommandExecutionResult.failure(ErrorCode.DOMAIN_IDEMPOTENCY_CONFLICT,
-                        "Command retry does not match a verified semantic receipt");
-            }
             // The historical content hash does not include the reply target.
             // Recover the original committed UUID from the durable receipt.
             // A retried caller may regenerate its proposed UUID: the server
@@ -140,8 +132,8 @@ public final class DomainStateMachine {
     }
 
     /**
-     * Versioned digest of the canonical protocol body for selected durable
-     * message/reaction operations. The random command UUID and timestamp
+     * Versioned digest of every canonical domain command body. The random
+     * command UUID and timestamp
      * are not part of a business retry. SEND_MESSAGE may regenerate a
      * proposed message UUID; the committed UUID remains receipt authority.
      */
@@ -152,8 +144,6 @@ public final class DomainStateMachine {
             normalized = new SendMessageCommand(unused, 0L, send.callerUserId(),
                     send.callerDeviceId(), send.clientMessageId(), unused,
                     send.conversationId(), send.content(), send.attachment(), send.replyToMessageId());
-        } else if (!(command instanceof AddReactionCommand) && !(command instanceof RemoveReactionCommand)) {
-            return null;
         }
         ByteBuffer bytes = normalized.encode().duplicate();
         try {

@@ -61,6 +61,25 @@ public final class IdempotencyTracker {
     }
 
     /**
+     * Canonical operation identity is authoritative. The historical Java
+     * hash may collide or change across JVMs (e.g. enum identity hashes).
+     * An older record with no semantic evidence cannot confirm a retry.
+     */
+    public CheckResult checkSemantic(IdempotencyKey key, String fingerprint) {
+        if (!key.isIdempotencyEnabled()) {
+            return CheckResult.newCommand();
+        }
+        IdempotencyRecord existing = records.get(key);
+        if (existing == null) {
+            return CheckResult.newCommand();
+        }
+        if (fingerprint != null && fingerprint.equals(existing.semanticFingerprint())) {
+            return CheckResult.replay(existing);
+        }
+        return CheckResult.conflict();
+    }
+
+    /**
      * Records a newly committed command result.
      */
     public synchronized void record(IdempotencyRecord record) {
