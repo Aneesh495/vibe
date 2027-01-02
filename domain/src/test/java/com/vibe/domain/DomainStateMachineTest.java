@@ -643,4 +643,37 @@ class DomainStateMachineTest {
         assertThat(unknown.path("mutationActorUserId").isNull()).isTrue();
         assertThat(unknown.path("deleted").asBoolean()).isTrue();
     }
+    @Test
+    void removingMissingMembersReturnsDeterministicErrorsWithoutAdvancingSequence() {
+        registerTestUser("alice", "user-alice");
+        registerTestUser("bob", "user-bob");
+        registerTestUser("carol", "user-carol");
+        UUID conv = UUID.randomUUID();
+        assertThat(stateMachine.apply(new CreateConversationCommand(UUID.randomUUID(), 1L,
+                "user-alice", "dev", "create-removal", conv, ConversationType.GROUP,
+                "Removal", List.of("user-alice", "user-bob"))).isSuccess()).isTrue();
+        var conversation = stateMachine.getConversation(conv);
+        long initial = conversation.currentSeq();
+        var missing = new RemoveMemberCommand(UUID.randomUUID(), 2L,
+                "user-alice", "dev", "absent-removal", conv, "user-carol");
+        assertThat(stateMachine.apply(missing).errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER);
+        assertThat(stateMachine.apply(missing).errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER);
+        assertThat(conversation.currentSeq()).isEqualTo(initial);
+        assertThat(stateMachine.apply(new RemoveMemberCommand(UUID.randomUUID(), 3L,
+                "user-bob", "dev", "member-absent", conv, "user-carol"))
+                .errorCode()).isEqualTo(ErrorCode.AUTH_FORBIDDEN);
+        assertThat(stateMachine.apply(new RemoveMemberCommand(UUID.randomUUID(), 4L,
+                "user-carol", "dev", "outsider-removal", conv, "user-bob"))
+                .errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER);
+        assertThat(conversation.currentSeq()).isEqualTo(initial);
+        var removal = new RemoveMemberCommand(UUID.randomUUID(), 5L,
+                "user-alice", "dev", "remove-bob", conv, "user-bob");
+        assertThat(stateMachine.apply(removal).assignedSeq()).isEqualTo(initial + 1);
+        assertThat(stateMachine.apply(removal).assignedSeq()).isEqualTo(initial + 1);
+        assertThat(stateMachine.apply(new RemoveMemberCommand(UUID.randomUUID(), 6L,
+                "user-alice", "dev", "remove-again", conv, "user-bob"))
+                .errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER);
+        assertThat(conversation.currentSeq()).isEqualTo(initial + 1);
+        assertThat(conversation.isMember("user-bob")).isFalse();
+    }
 }
