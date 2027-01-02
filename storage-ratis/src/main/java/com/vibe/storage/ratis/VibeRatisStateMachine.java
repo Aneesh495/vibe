@@ -95,7 +95,7 @@ public class VibeRatisStateMachine extends BaseStateMachine {
         ByteString data = entry.getStateMachineLogEntry().getLogData();
 
         try {
-            DomainCommand command = DomainCommandCodec.decode(ByteBuffer.wrap(data.toByteArray()));
+            DomainCommand command = DomainCommandCodec.decodeDurable(ByteBuffer.wrap(data.toByteArray()));
             CommandExecutionResult result = domainStateMachine.apply(command);
             domainStateMachine.setLastAppliedIndex(index);
             updateLastAppliedTermIndex(term, index);

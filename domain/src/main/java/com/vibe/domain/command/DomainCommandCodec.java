@@ -9,11 +9,35 @@ import java.nio.ByteBuffer;
  */
 public final class DomainCommandCodec {
 
+    // "ROL2": durable authorization contract, not a wire protocol field.
+    static final int MEMBER_ROLE_POLICY_V2 = 0x524F4C32;
+
     private DomainCommandCodec() {
     }
 
     public static ByteBuffer encode(DomainCommand command) {
         return command.encode();
+    }
+
+    /** Encode a new log entry; the server, not the client, selects its policy. */
+    public static ByteBuffer encodeDurable(DomainCommand command) {
+        ByteBuffer body = encode(command);
+        if (!(command instanceof AddMemberCommand)) return body;
+        return ByteBuffer.allocate(body.remaining() + Integer.BYTES)
+                .put(body).putInt(MEMBER_ROLE_POLICY_V2).flip();
+    }
+
+    /** Used only by authoritative log replay, including replicated apply. */
+    public static DomainCommand decodeDurable(ByteBuffer src) {
+        if (src.getShort(src.position()) == CommandType.ADD_MEMBER.code()) {
+            src.getShort();
+            return AddMemberCommand.decodeDurable(src);
+        }
+        return decode(src);
+    }
+
+    public static DomainCommand forSubmission(DomainCommand command) {
+        return command instanceof AddMemberCommand member ? member.forSubmission() : command;
     }
 
     public static DomainCommand decode(ByteBuffer src) {

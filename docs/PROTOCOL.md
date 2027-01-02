@@ -332,3 +332,34 @@ known, nondeleted, committed parents across cached conversations;
 older known parents can be selected explicitly. This is bounded
 reconciliation for in-memory known content, not full historical replay
 or durable persistence of every message across client reload.
+
+
+### Membership role authority and durable replay compatibility
+
+A new ADD_MEMBER command may be issued only by an owner or administrator.
+Both the requested role and the target's existing role (if any) must be
+strictly subordinate to the caller. An owner may invite, promote or demote
+members and administrators; an administrator may manage ordinary members.
+Neither may create another owner using this operation or modify their own
+or an equal/higher role. Ownership transfer is not an ADD_MEMBER operation.
+A denial consumes no conversation sequence and emits no membership event.
+Authorized role updates keep the original join sequence and receipt state.
+
+The public ADD_MEMBER command body is unchanged. Durable new ADD_MEMBER
+entries append the server-selected four-byte ROL2 marker, committing the
+strict policy along with the command. Only authoritative WAL/Raft apply
+recognizes the unmarked historical format with its legacy policy. New
+submissions are always normalized to the strict policy; public decoding does
+not accept a policy suffix. The business identity fingerprint remains the
+original command body, so exact prior receipts may be returned without a
+fresh mutation. Unknown durable markers are rejected. Already committed
+history is not retroactively reinterpreted; this change does not revoke
+existing roles created by older policy or resolve ownership transfer.
+
+All replicas must upgrade together before writing the new durable format;
+a mixed-version deployment or rollback to an older permissive binary is
+not supported. This reflects a policy change, not a new public wire version.
+Native tests cover real legacy WAL reconstruction, a strict denied command
+and a permitted member command through restart, exact legacy receipt replay,
+replicated state-machine log application of both formats, and authenticated
+command handling. A message already committed under old policy is not deleted.
