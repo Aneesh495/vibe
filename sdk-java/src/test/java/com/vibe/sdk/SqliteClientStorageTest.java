@@ -633,4 +633,70 @@ class SqliteClientStorageTest {
         assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(12L);
         assertThat(storage.getMessages(conv,10,0).getFirst().replyToMessageId()).isEqualTo(parent);
     }
+
+    @Test
+    void genuineLegacyMessageSchemaMigratesWithoutInventingReplyIdentity(@TempDir Path legacyDir) throws Exception {
+        UUID conv=UUID.randomUUID(), message=UUID.randomUUID(), parent=UUID.randomUUID(), attachment=UUID.randomUUID();
+        Path path=legacyDir.resolve("legacy.db");
+        // Exact pre-reply SQLite table shape, created directly instead of
+        // constructing an unknown row through the upgraded storage writer.
+        try (var connection=DriverManager.getConnection("jdbc:sqlite:"+path.toAbsolutePath());
+             var statement=connection.createStatement()) {
+            statement.execute("""
+                    CREATE TABLE conversations (
+                        conversation_id TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,
+                        created_at INTEGER NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0,
+                        unread_count INTEGER NOT NULL DEFAULT 0
+                    )
+                    """);
+            statement.execute("""
+                    CREATE TABLE messages (
+                        message_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL,
+                        seq_number INTEGER NOT NULL, content TEXT NOT NULL, timestamp INTEGER NOT NULL,
+                        status TEXT NOT NULL, attachment_id TEXT, attachment_name TEXT, attachment_size INTEGER,
+                        FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE
+                    )
+                    """);
+            try (var cs=connection.prepareStatement("INSERT INTO conversations VALUES (?,?,?,?,?,?)")) {
+                cs.setString(1,conv.toString()); cs.setString(2,"GROUP"); cs.setString(3,"legacy");
+                cs.setLong(4,1L); cs.setLong(5,9L); cs.setInt(6,2); cs.executeUpdate();
+            }
+            try (var ms=connection.prepareStatement("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)")) {
+                ms.setString(1,message.toString()); ms.setString(2,conv.toString()); ms.setString(3,"sender");
+                ms.setLong(4,7L); ms.setString(5,"original"); ms.setLong(6,2L); ms.setString(7,"READ");
+                ms.setString(8,attachment.toString()); ms.setString(9,"fixture.txt"); ms.setLong(10,5L);
+                ms.executeUpdate();
+            }
+        }
+        var snapshot=new com.vibe.protocol.payload.ContentSnapshotPayload(conv,message,7L,12L,20L,
+                "sender","sender",parent,3L,false,"edited");
+        try (var migrated=new SqliteClientStorage(legacyDir,"legacy")) {
+            assertThat(migrated.getMessages(conv,10,0)).singleElement().satisfies(row -> {
+                assertThat(row.content()).isEqualTo("original");
+                assertThat(row.status()).isEqualTo(MessageDeliveryStatus.READ);
+                assertThat(row.replyIdentityKnown()).isFalse();
+                assertThat(row.replyToMessageId()).isNull();
+                assertThat(row.attachmentId()).isEqualTo(attachment);
+                assertThat(row.attachmentSize()).isEqualTo(5L);
+            });
+            assertThat(migrated.knowsContentParent(conv,message)).isFalse();
+            assertThatThrownBy(() -> migrated.acceptContentSnapshot(snapshot)).isInstanceOf(SQLException.class);
+            assertThat(migrated.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(9L);
+            migrated.acceptIncomingMessage(new StoredMessage(message,conv,"sender",7L,"original",2L,
+                    MessageDeliveryStatus.DELIVERED,attachment,"fixture.txt",5L).withReplyIdentity(parent));
+            assertThat(migrated.knowsContentParent(conv,message)).isTrue();
+            migrated.acceptContentSnapshot(snapshot);
+        }
+        try (var reopened=new SqliteClientStorage(legacyDir,"legacy")) {
+            assertThat(reopened.getMessages(conv,10,0)).singleElement().satisfies(row -> {
+                assertThat(row.content()).isEqualTo("edited");
+                assertThat(row.status()).isEqualTo(MessageDeliveryStatus.READ);
+                assertThat(row.replyIdentityKnown()).isTrue();
+                assertThat(row.replyToMessageId()).isEqualTo(parent);
+                assertThat(row.attachmentId()).isEqualTo(attachment);
+            });
+            assertThat(reopened.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(9L);
+            assertThat(reopened.getConversation(conv).orElseThrow().unreadCount()).isEqualTo(2);
+        }
+    }
 }
