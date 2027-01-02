@@ -641,6 +641,49 @@ public final class DomainStateMachine {
         return result;
     }
 
+
+    public record ContentSnapshot(UUID conversationId, UUID messageId, long sendSeq,
+                                  long mutationSeq, long watermark, String senderUserId,
+                                  String mutationActorUserId, UUID replyToMessageId,
+                                  long editedAt, boolean deleted, String content) {}
+
+    /**
+     * Capture one known parent under the same monitor as the committed edit/delete.
+     * A missing, hidden, unversioned or oversize parent yields no authoritative result.
+     */
+    public synchronized Optional<ContentSnapshot> contentSnapshot(
+            UUID convId, String userId, UUID parent) {
+        Conversation conversation = conversations.get(convId);
+        if (conversation == null || userId == null || !conversation.isMember(userId)) {
+            return Optional.empty();
+        }
+        Message message = messagesById.get(parent);
+        if (message == null || !convId.equals(message.conversationId()) ||
+                !conversation.canAccessHistory(userId, message.seq()) ||
+                socialGraph.isBlockedEitherWay(userId, message.senderUserId())) {
+            return Optional.empty();
+        }
+        long watermark = conversation.currentSeq();
+        long version = message.mutationSeq();
+        String actor = message.mutationActorUserId();
+        if (version <= message.seq() || version > watermark || actor == null || actor.isBlank()) {
+            return Optional.empty();
+        }
+        String content = message.isDeleted() ? "" : message.content();
+        int senderBytes = message.senderUserId().getBytes(StandardCharsets.UTF_8).length;
+        int actorBytes = actor.getBytes(StandardCharsets.UTF_8).length;
+        int contentBytes = content.getBytes(StandardCharsets.UTF_8).length;
+        // The response uses three short UTF-8 strings and fixed identity fields;
+        // refuse rather than truncate a snapshot that cannot fit one bounded frame.
+        long bytes = 72L + (message.replyToMessageId() == null ? 0 : 16) +
+                senderBytes + actorBytes + contentBytes;
+        if (senderBytes > 65535 || actorBytes > 65535 || contentBytes > 65535 ||
+                bytes > 65536) return Optional.empty();
+        return Optional.of(new ContentSnapshot(convId, parent, message.seq(), version, watermark,
+                message.senderUserId(), actor, message.replyToMessageId(), message.editedAt(),
+                message.isDeleted(), content));
+    }
+
     public record ReactionActor(String emoji, String userId) {}
     public record ReactionSnapshot(UUID messageId, long watermark,
                                    boolean complete, List<ReactionActor> actors) {}
