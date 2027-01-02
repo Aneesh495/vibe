@@ -67,7 +67,7 @@ separate concerns.
 
 The Java desktop chat exposes **Refresh message from server** on a selected
 committed message with verified reply identity. It issues at most one
-in-flight request for the selected conversation and local session; scrolling,
+in-flight request per panel, even while selections change; scrolling,
 rendering, ordinary message events and list refreshes do not issue snapshot
 requests. A positive response updates the current message projection without
 advancing the delivery cursor. Unavailable content is reported as

@@ -231,7 +231,6 @@ public final class ChatThreadPanel extends JPanel {
     private void onStateChanged() {
         if (refreshContext != null && !isCurrentComposer(refreshContext)) {
             refreshGeneration++;
-            refreshPending = false;
             refreshContext = null;
             refreshStatus.setText(" ");
             refreshStatus.setVisible(false);
@@ -342,7 +341,7 @@ public final class ChatThreadPanel extends JPanel {
         if (!isCurrentComposer(context)) return;
         // One deliberately selected message per request. Do not turn list
         // refresh, account changes or ordinary events into query fan-out.
-        if (refreshPending && context.equals(refreshContext)) return;
+        if (refreshPending) return;
         long generation = ++refreshGeneration;
         refreshContext = context;
         refreshPending = false;
@@ -358,8 +357,8 @@ public final class ChatThreadPanel extends JPanel {
         showRefreshStatus("Checking selected message...", false);
         source.refreshMessageContent(context.conversationId(), selected.messageId())
                 .whenComplete((applied, failure) -> SwingUtilities.invokeLater(() -> {
-                    if (generation != refreshGeneration || !isCurrentComposer(context)) return;
                     refreshPending = false;
+                    if (generation != refreshGeneration || !isCurrentComposer(context)) return;
                     if (failure != null) {
                         Throwable cause = failure;
                         while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null)
