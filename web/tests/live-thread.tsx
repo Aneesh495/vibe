@@ -1,6 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { ConversationType, MessageDeliveryStatus, VibeClient, type VibeEventMap, Frame, FrameType, BufferUtil, decodeQueuedSend, VibeClientStorage } from '@vibe/sdk';
+import { ConversationType, MessageDeliveryStatus, VibeClient, type VibeEventMap, Frame, FrameType, EventType, BufferUtil, decodeQueuedSend, VibeClientStorage } from '@vibe/sdk';
 import { App } from '../src/App';
 
 let signedIn: VibeClient | undefined;
@@ -120,6 +120,47 @@ Object.assign(window, {
   fixtureHasPendingSend(){return !!held;},
   fixtureReloadPending(){return new VibeClientStorage(prefix,'reader').getPendingOutbox().length;},
   fixturePendingReply(){const row = new VibeClientStorage(prefix,'reader').getPendingOutbox()[0];return row ? decodeQueuedSend(row,'reader').replyToMessageId : null;},
+  fixturePendingReaction() {
+    if (!held) throw new Error('No pending reaction');
+    const view=new DataView(held.frame.payload.buffer,held.frame.payload.byteOffset,held.frame.payload.byteLength);
+    const type=view.getUint16(0,false);
+    const id=BufferUtil.readString(view,2);
+    const conv=BufferUtil.readUUID(view,id.nextOffset);
+    const inner=BufferUtil.readBytes(view,conv.nextOffset);
+    const body=new DataView(inner.value.buffer);
+    let at=26;
+    for(let i=0;i<3;i++)at=BufferUtil.readString(body,at).nextOffset;
+    return {type,conversationId:conv.value,messageId:BufferUtil.readUUID(body,at).value,
+      emoji:BufferUtil.readString(body,at+32).value};
+  },
+  fixtureFinishReaction(accepted:boolean,version:number) {
+    if (!held) throw new Error('No pending reaction');
+    const {frame,resolve}=held; held=undefined;
+    const body=new TextEncoder().encode(accepted?'OK':'denied');
+    const bytes=new Uint8Array(23+body.length);
+    const view=new DataView(bytes.buffer);
+    view.setUint8(0,accepted?0:1);
+    view.setBigInt64(1,accepted?BigInt(version):-1n,false);
+    view.setUint16(17,accepted?0:0x5005,false);
+    view.setUint32(19,body.length,false); bytes.set(body,23);
+    resolve(Frame.create(FrameType.COMMAND_RESULT,frame.header.correlationId,bytes));
+  },
+  fixtureReceiveReaction(conversationId:string,messageId:string,present:boolean,version:number) {
+    if (!signedIn) throw new Error('Fixture has not authenticated');
+    const emoji='👍',user='friend';
+    const inner=new DataView(new ArrayBuffer(16+BufferUtil.stringByteLength(emoji)));
+    BufferUtil.writeString(inner,BufferUtil.writeUUID(inner,0,messageId),emoji);
+    const body=new Uint8Array(inner.buffer);
+    const outer=new DataView(new ArrayBuffer(16+8+16+2+BufferUtil.stringByteLength(user)+8+BufferUtil.bytesLength(body)));
+    let at=BufferUtil.writeUUID(outer,0,conversationId);
+    outer.setBigInt64(at,BigInt(version),false);at+=8;
+    at=BufferUtil.writeUUID(outer,at,'dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+    outer.setUint16(at,present?EventType.REACTION_ADDED:EventType.REACTION_REMOVED,false);at+=2;
+    at=BufferUtil.writeString(outer,at,user);outer.setBigInt64(at,1234n,false);
+    BufferUtil.writeBytes(outer,at+8,body);
+    (signedIn as unknown as {handleIncomingFrame(frame:Frame):void}).handleIncomingFrame(
+      Frame.create(FrameType.CONVERSATION_EVENT,0n,new Uint8Array(outer.buffer)));
+  },
   fixtureFinishSend() {
     if (!held) throw new Error('No pending transport response');
     const { frame, resolve } = held;
