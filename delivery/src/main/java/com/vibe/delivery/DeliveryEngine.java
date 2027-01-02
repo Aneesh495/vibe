@@ -183,26 +183,37 @@ public final class DeliveryEngine implements Closeable {
         if (knownReactionParents != null) {
             var parents = new LinkedHashSet<>(knownReactionParents);
             messages.forEach(m -> parents.add(m.messageId()));
-            for (var snapshot : stateMachine.reactionSnapshots(conversationId, session.userId(), parents)) {
-                int size = 19;
-                for (var actor : snapshot.actors()) {
-                    size += PayloadCodecUtil.stringByteLength(actor.emoji());
-                    size += PayloadCodecUtil.stringByteLength(actor.userId());
-                }
-                ByteBuffer body = ByteBuffer.allocate(size);
-                PayloadCodecUtil.writeUUID(body, snapshot.messageId());
-                body.put((byte) (snapshot.complete() ? 0 : 1));
-                body.putShort((short) snapshot.actors().size());
-                for (var actor : snapshot.actors()) {
-                    PayloadCodecUtil.writeString(body, actor.emoji());
-                    PayloadCodecUtil.writeString(body, actor.userId());
-                }
-                var payload = new ConversationEventPayload(conversationId, snapshot.watermark(),
-                        UUID.randomUUID(), ConversationEventPayload.EVENT_REACTION_SNAPSHOT,
-                        "", System.currentTimeMillis(), body.array());
-                // Snapshot watermark is not a message/event delivery cursor.
-                session.tryEnqueue(Frame.create(FrameType.CONVERSATION_EVENT, 0L, payload.encode()), true, metrics);
+            replayReactionSnapshots(conversationId, session, parents);
+        }
+    }
+
+    public void replayReactionSnapshots(UUID conversationId, UserSession session,
+                                        java.util.Collection<UUID> parents) {
+        Objects.requireNonNull(conversationId);
+        Objects.requireNonNull(session);
+        Objects.requireNonNull(parents);
+        // Reconnect may add 100 replayed parents to the 100 supplied;
+        // selected requests are independently limited to 100 by the codec.
+        if (parents.size() > 200) throw new IllegalArgumentException("Too many reaction parents");
+        for (var snapshot : stateMachine.reactionSnapshots(conversationId, session.userId(), parents)) {
+            int size = 19;
+            for (var actor : snapshot.actors()) {
+                size += PayloadCodecUtil.stringByteLength(actor.emoji());
+                size += PayloadCodecUtil.stringByteLength(actor.userId());
             }
+            ByteBuffer body = ByteBuffer.allocate(size);
+            PayloadCodecUtil.writeUUID(body, snapshot.messageId());
+            body.put((byte) (snapshot.complete() ? 0 : 1));
+            body.putShort((short) snapshot.actors().size());
+            for (var actor : snapshot.actors()) {
+                PayloadCodecUtil.writeString(body, actor.emoji());
+                PayloadCodecUtil.writeString(body, actor.userId());
+            }
+            var payload = new ConversationEventPayload(conversationId, snapshot.watermark(),
+                    UUID.randomUUID(), ConversationEventPayload.EVENT_REACTION_SNAPSHOT,
+                    "", System.currentTimeMillis(), body.array());
+            // Snapshot watermark is not a message/event delivery cursor.
+            session.tryEnqueue(Frame.create(FrameType.CONVERSATION_EVENT, 0L, payload.encode()), true, metrics);
         }
     }
 

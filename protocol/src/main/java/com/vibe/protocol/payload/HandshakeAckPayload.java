@@ -11,21 +11,31 @@ public record HandshakeAckPayload(
         int heartbeatIntervalMs,
         int maxFrameSize,
         long serverEpochTimestamp,
-        byte[] sessionSalt
+        byte[] sessionSalt,
+        int grantedCapabilities
 ) {
+
+    public static final int CAP_SELECTED_REACTION_SNAPSHOT = 0x100;
+
+    public HandshakeAckPayload(int serverVersion, int heartbeatIntervalMs, int maxFrameSize,
+                               long serverEpochTimestamp, byte[] sessionSalt) {
+        this(serverVersion, heartbeatIntervalMs, maxFrameSize, serverEpochTimestamp, sessionSalt, 0);
+    }
 
     public HandshakeAckPayload {
         Objects.requireNonNull(sessionSalt, "sessionSalt must not be null");
     }
 
     public ByteBuffer encode() {
-        int size = 4 + 4 + 4 + 8 + PayloadCodecUtil.shortBytesLength(sessionSalt);
+        int size = 4 + 4 + 4 + 8 + PayloadCodecUtil.shortBytesLength(sessionSalt)
+                + (grantedCapabilities == 0 ? 0 : 4);
         ByteBuffer buf = ByteBuffer.allocate(size);
         buf.putInt(serverVersion);
         buf.putInt(heartbeatIntervalMs);
         buf.putInt(maxFrameSize);
         buf.putLong(serverEpochTimestamp);
         PayloadCodecUtil.writeShortBytes(buf, sessionSalt);
+        if (grantedCapabilities != 0) buf.putInt(grantedCapabilities);
         buf.flip();
         return buf;
     }
@@ -36,6 +46,10 @@ public record HandshakeAckPayload(
         int maxFrameSize = src.getInt();
         long serverEpochTimestamp = src.getLong();
         byte[] sessionSalt = PayloadCodecUtil.readShortBytes(src);
-        return new HandshakeAckPayload(serverVersion, heartbeatIntervalMs, maxFrameSize, serverEpochTimestamp, sessionSalt);
+        if (src.remaining() != 0 && src.remaining() != 4)
+            throw new IllegalArgumentException("Invalid handshake capability extension");
+        int granted = src.hasRemaining() ? src.getInt() : 0;
+        return new HandshakeAckPayload(serverVersion, heartbeatIntervalMs, maxFrameSize,
+                serverEpochTimestamp, sessionSalt, granted);
     }
 }

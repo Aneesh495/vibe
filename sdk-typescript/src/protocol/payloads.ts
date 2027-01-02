@@ -84,6 +84,15 @@ export function encodeHandshake(h: HandshakePayload): Uint8Array {
   return new Uint8Array(buf);
 }
 
+// Optional suffix on an ACK, only emitted for a requested capability.
+export const CAP_SELECTED_REACTION_SNAPSHOT = 0x100;
+export function handshakeGrantedCapabilities(bytes: Uint8Array): number {
+  if (bytes.byteLength < 22) return 0;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const at = 22 + view.getUint16(20, false);
+  return bytes.byteLength === at + 4 ? view.getUint32(at, false) : 0;
+}
+
 // 0x03 AUTHENTICATE
 export interface AuthenticatePayload {
   authMethod: number; // 0x01: password, 0x02: token
@@ -176,11 +185,14 @@ export interface SubscribePayload {
   lastKnownSeq: bigint;
   limit: number;
   reactionParents?: string[];
+  snapshotOnly?: boolean;
 }
 
 export function encodeSubscribe(s: SubscribePayload): Uint8Array {
   const parents = s.reactionParents;
   if (parents && parents.length > 100) throw new Error('Too many reaction parents');
+  if (s.snapshotOnly && (s.lastKnownSeq !== 0n || s.limit !== 0 || !parents?.length))
+    throw new Error('Snapshot-only requests require parents and no replay');
   const buf = new ArrayBuffer(28 + (parents ? 2 + 16 * parents.length : 0));
   const view = new DataView(buf);
   let offset = BufferUtil.writeUUID(view, 0, s.conversationId);
@@ -188,7 +200,7 @@ export function encodeSubscribe(s: SubscribePayload): Uint8Array {
   offset += 8;
   view.setUint32(offset, s.limit, false); offset += 4;
   if (parents) {
-    view.setUint16(offset, parents.length, false); offset += 2;
+    view.setUint16(offset, parents.length | (s.snapshotOnly ? 0x8000 : 0), false); offset += 2;
     for (const id of parents) offset = BufferUtil.writeUUID(view, offset, id);
   }
   return new Uint8Array(buf);

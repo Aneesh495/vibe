@@ -262,6 +262,13 @@ class AuthorizationMatrixAcceptanceTest {
                     "alice","dev","send-"+c,parent,c,"Parent",null),
                     true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
         }
+        // Leave the selected public parent older than the ordinary reconnect window.
+        for (int i=0; i<105; i++) {
+            assertThat(durabilityAdapter.executeCommand(new SendMessageCommand(UUID.randomUUID(),4L+i,
+                    "alice","dev","newer-"+i,UUID.randomUUID(),publicConv,"Newer "+i,null),
+                    true).get(5,TimeUnit.SECONDS).isSuccess()).isTrue();
+        }
+        assertThat(stateMachine.getMessages(publicConv,0,200)).hasSize(106);
         var conn = new MockConn();
         conn.setUserId("bob");
         conn.setDeviceId("dev");
@@ -272,7 +279,7 @@ class AuthorizationMatrixAcceptanceTest {
         var error = conn.poll(2,TimeUnit.SECONDS);
         assertThat(error.type()).isEqualTo(FrameType.ERROR);
         assertThat(ErrorPayload.decode(error.payload()).errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER.code());
-        var allowed = new SubscribePayload(publicConv,10,100,List.of(privateParent,publicParent));
+        var allowed = new SubscribePayload(publicConv,1000,100,List.of(privateParent,publicParent));
         handler.handleFrame(conn, Frame.create(FrameType.SUBSCRIBE,302L,allowed.encode()));
         var response = conn.poll(2,TimeUnit.SECONDS);
         assertThat(response).isNotNull();
@@ -281,6 +288,42 @@ class AuthorizationMatrixAcceptanceTest {
         assertThat(event.conversationId()).isEqualTo(publicConv);
         assertThat(PayloadCodecUtil.readUUID(ByteBuffer.wrap(event.payload()))).isEqualTo(publicParent);
         assertThat(session.getCursor(publicConv)).isZero();
+        assertThat(conn.poll(100,TimeUnit.MILLISECONDS)).isNull();
+
+        handler.handleFrame(conn, Frame.create(FrameType.HANDSHAKE,303L,
+                new HandshakePayload(1,"legacy","dev",0).encode()));
+        var legacyAck=conn.poll(2,TimeUnit.SECONDS);
+        assertThat(legacyAck.type()).isEqualTo(FrameType.HANDSHAKE_ACK);
+        assertThat(legacyAck.payload().remaining()).isEqualTo(38);
+
+        // A snapshot-only request names one selected older parent; it
+        // must not replay even the existing public message at seq 1.
+        handler.handleFrame(conn, Frame.create(FrameType.HANDSHAKE,304L,
+                new HandshakePayload(1,"test","dev",0x100).encode()));
+        var ack = conn.poll(2,TimeUnit.SECONDS);
+        assertThat(ack.type()).isEqualTo(FrameType.HANDSHAKE_ACK);
+        var rawAck = ack.payload().duplicate();
+        assertThat(rawAck.remaining()).isEqualTo(42);
+        assertThat(rawAck.getInt(rawAck.limit()-4)).isEqualTo(0x100);
+        var snapshotDenied=new SubscribePayload(privateConv,0,0,List.of(privateParent),true);
+        handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,305L,snapshotDenied.encode()));
+        var denial=conn.poll(2,TimeUnit.SECONDS);
+        assertThat(denial.type()).isEqualTo(FrameType.ERROR);
+        assertThat(ErrorPayload.decode(denial.payload()).errorCode()).isEqualTo(ErrorCode.DOMAIN_NOT_A_MEMBER.code());
+        var targeted = ByteBuffer.allocate(62);
+        PayloadCodecUtil.writeUUID(targeted,publicConv);
+        targeted.putLong(0).putInt(0).putShort((short)0x8002);
+        PayloadCodecUtil.writeUUID(targeted,privateParent);
+        PayloadCodecUtil.writeUUID(targeted,publicParent);
+        targeted.flip();
+        session.updateCursor(publicConv,17);
+        handler.handleFrame(conn,Frame.create(FrameType.SUBSCRIBE,306L,targeted));
+        var snapshot = conn.poll(2,TimeUnit.SECONDS);
+        assertThat(snapshot.type()).isEqualTo(FrameType.CONVERSATION_EVENT);
+        var only = ConversationEventPayload.decode(snapshot.payload());
+        assertThat(only.eventType()).isEqualTo(ConversationEventPayload.EVENT_REACTION_SNAPSHOT);
+        assertThat(PayloadCodecUtil.readUUID(ByteBuffer.wrap(only.payload()))).isEqualTo(publicParent);
+        assertThat(session.getCursor(publicConv)).isEqualTo(17);
         assertThat(conn.poll(100,TimeUnit.MILLISECONDS)).isNull();
     }
 }
