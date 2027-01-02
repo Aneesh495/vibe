@@ -778,4 +778,87 @@ class DomainStateMachineTest {
         assertThat(restored.getMessages(other,1L,1).getFirst().content()).isEqualTo("other");
         assertThat(restored.lastAppliedIndex()).isEqualTo(17L);
     }
+    @Test
+    void originalSendDigestSurvivesEditDeleteAndUnknownLegacyRestore() throws Exception {
+        registerTestUser("reply-user", "user-reply");
+        UUID conv = new UUID(0L, 0x123L), parent = new UUID(0L, 1L);
+        UUID message = new UUID(0L, 2L), attachmentId = new UUID(0L, 42L);
+        createReplyGroup(conv);
+        assertThat(stateMachine.apply(replyCommand("parent", parent, conv, null)).assignedSeq()).isEqualTo(1);
+        var attachment = new com.vibe.domain.entity.AttachmentInfo(
+                attachmentId, "é.txt", "text/plain", 12L, -1, true);
+        var original = new SendMessageCommand(UUID.randomUUID(), 11L, "user-reply", "device",
+                "orig", message, conv, "Aa ☃", attachment, parent);
+        assertThat(stateMachine.apply(original).assignedSeq()).isEqualTo(2);
+        // Independent byte layout, not SendMessageCommand.encode() or the
+        // fingerprint helper. The domain separator distinguishes this
+        // digest from the device-bound idempotency receipt.
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var out = new java.io.DataOutputStream(bytes)) {
+            out.write("vibe-original-send-v1".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            out.writeByte(0);
+            out.writeShort(0x0030);
+            out.write(new byte[24]); // normalized command UUID and timestamp
+            writeDigestText(out, "user-reply");
+            writeDigestText(out, "");
+            writeDigestText(out, "orig");
+            out.write(new byte[16]); // normalized proposed message UUID
+            out.writeLong(0L); out.writeLong(0x123L);
+            writeDigestText(out, "Aa ☃");
+            out.writeByte(1);
+            out.writeLong(0L); out.writeLong(42L);
+            writeDigestText(out, "é.txt");
+            writeDigestText(out, "text/plain");
+            out.writeLong(12L); out.writeInt(-1); out.writeByte(1);
+            out.writeByte(1); out.writeLong(0L); out.writeLong(1L);
+        }
+        String expected = "v1:" + java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()));
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var sentRow = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(stateMachine))
+                .path("messages").get(1);
+        assertThat(sentRow.path("originalSendDigest").asText())
+                .as("fresh authoritative send has canonical original digest").isEqualTo(expected);
+        assertThat(stateMachine.apply(new EditMessageCommand(UUID.randomUUID(), 12L,
+                "user-reply", "device", "edit-orig", message, conv, "changed")).assignedSeq()).isEqualTo(3);
+        var edited = new DomainStateMachine();
+        edited.restore(com.vibe.domain.state.SnapshotCodec.deserialize(
+                com.vibe.domain.state.SnapshotCodec.serialize(stateMachine)));
+        assertThat(edited.getMessages(conv, 1, 10).get(1).content()).isEqualTo("changed");
+        var editedRow = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(edited))
+                .path("messages").get(1);
+        assertThat(editedRow.path("originalSendDigest").asText()).isEqualTo(expected);
+        assertThat(edited.apply(new DeleteMessageCommand(UUID.randomUUID(), 13L,
+                "user-reply", "device", "delete-orig", message, conv)).assignedSeq()).isEqualTo(4);
+        var deleted = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(edited));
+        var deletedRow = deleted.path("messages").get(1);
+        assertThat(deletedRow.path("originalSendDigest").asText()).isEqualTo(expected);
+        assertThat(deletedRow.path("content").asText()).isEqualTo("[Message deleted]");
+        assertThat(deletedRow.path("attachment").isNull()).isTrue();
+        var reopened = new DomainStateMachine();
+        reopened.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(deleted)));
+        assertThat(mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(reopened))
+                .path("messages").get(1).path("originalSendDigest").asText()).isEqualTo(expected);
+        assertThat(reopened.apply(original).assignedSeq()).isEqualTo(2);
+        assertThat(reopened.getConversation(conv).currentSeq()).isEqualTo(4);
+
+        // Old and malformed digest fields never acquire authority from
+        // current content, even for a row that appears unmodified.
+        ((com.fasterxml.jackson.databind.node.ObjectNode) deleted.path("messages").get(0))
+                .remove("originalSendDigest");
+        ((com.fasterxml.jackson.databind.node.ObjectNode) deletedRow).put("originalSendDigest", "v1:invalid");
+        var legacy = new DomainStateMachine();
+        legacy.restore(com.vibe.domain.state.SnapshotCodec.deserialize(mapper.writeValueAsBytes(deleted)));
+        var legacyRows = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(legacy)).path("messages");
+        assertThat(legacyRows.get(0).path("originalSendDigest").isNull()).isTrue();
+        assertThat(legacyRows.get(1).path("originalSendDigest").isNull()).isTrue();
+        assertThat(legacyRows.get(1).path("deleted").asBoolean()).isTrue();
+    }
+
+    private static void writeDigestText(java.io.DataOutputStream out, String value) throws java.io.IOException {
+        byte[] encoded = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        out.writeShort(encoded.length);
+        out.write(encoded);
+    }
+
 }
