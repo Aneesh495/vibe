@@ -82,7 +82,7 @@ public final class LocalDurabilityAdapter implements DurabilityAdapter {
 
                 if (record.logIndex() >= targetIndex) {
                     if (record.type() == WalRecordType.COMMAND) {
-                        DomainCommand cmd = DomainCommandCodec.decode(ByteBuffer.wrap(record.payload()));
+                        DomainCommand cmd = DomainCommandCodec.decodeDurable(ByteBuffer.wrap(record.payload()));
                         stateMachine.apply(cmd);
                         stateMachine.setLastAppliedIndex(record.logIndex());
                     }
@@ -97,9 +97,10 @@ public final class LocalDurabilityAdapter implements DurabilityAdapter {
      * Submits a command for durable commit. Acknowledgment completes only after WAL fsync!
      */
     public CompletableFuture<CommandExecutionResult> executeCommand(DomainCommand command, boolean sync) {
-        return wal.append(command, sync).thenApply(committedIndex -> {
+        DomainCommand submission = DomainCommandCodec.forSubmission(command);
+        return wal.append(submission, sync).thenApply(committedIndex -> {
             // Fsync confirmed! Now apply deterministically to state machine
-            CommandExecutionResult result = stateMachine.apply(command);
+            CommandExecutionResult result = stateMachine.apply(submission);
             stateMachine.setLastAppliedIndex(committedIndex);
             return result;
         });

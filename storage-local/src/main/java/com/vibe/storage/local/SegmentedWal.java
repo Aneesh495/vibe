@@ -99,7 +99,7 @@ public final class SegmentedWal implements AutoCloseable {
             return f;
         }
 
-        ByteBuffer encodedCmd = DomainCommandCodec.encode(command);
+        ByteBuffer encodedCmd = DomainCommandCodec.encodeDurable(command);
         byte[] payload = new byte[encodedCmd.remaining()];
         encodedCmd.get(payload);
 

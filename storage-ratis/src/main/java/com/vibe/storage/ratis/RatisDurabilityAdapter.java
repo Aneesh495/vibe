@@ -118,7 +118,7 @@ public final class RatisDurabilityAdapter implements DurabilityAdapter {
             return f;
         }
 
-        ByteBuffer encoded = DomainCommandCodec.encode(command);
+        ByteBuffer encoded = DomainCommandCodec.encodeDurable(command);
         Message message = Message.valueOf(ByteString.copyFrom(encoded));
 
         return client.async().send(message).thenApply(reply -> {

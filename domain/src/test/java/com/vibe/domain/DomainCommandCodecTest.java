@@ -63,4 +63,26 @@ class DomainCommandCodecTest {
         assertThat(conv.title()).isEqualTo("General Chat");
         assertThat(conv.memberUserIds()).containsExactly("u1", "u2", "u3");
     }
+
+    @Test
+    void memberPolicyVersionIsDurableOnlyAndOldWireAlwaysRequiresAuthority() {
+        var command = new AddMemberCommand(UUID.randomUUID(), 4L, "admin", "dev", "grant",
+                UUID.randomUUID(), "user", com.vibe.domain.entity.MemberRole.OWNER);
+        var wire = DomainCommandCodec.encode(command);
+        assertThat(((AddMemberCommand) DomainCommandCodec.decode(wire.duplicate())).strictRoleHierarchy()).isTrue();
+        assertThat(((AddMemberCommand) DomainCommandCodec.decodeDurable(wire.duplicate())).strictRoleHierarchy()).isFalse();
+        var persisted = DomainCommandCodec.encodeDurable(command);
+        assertThat(persisted.remaining()).isEqualTo(wire.remaining()+4);
+        assertThat(((AddMemberCommand) DomainCommandCodec.decodeDurable(persisted.duplicate())).strictRoleHierarchy()).isTrue();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> DomainCommandCodec.decode(persisted.duplicate()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var legacy = (AddMemberCommand) DomainCommandCodec.decodeDurable(wire.duplicate());
+        assertThat(legacy.forSubmission().strictRoleHierarchy()).isTrue();
+        // Business identity remains exactly the original wire bytes.
+        assertThat(DomainCommandCodec.encode(legacy)).isEqualTo(wire);
+        assertThat(DomainCommandCodec.encodeDurable(legacy)).isEqualTo(persisted);
+        var corrupt = ByteBuffer.allocate(wire.remaining()+4).put(wire.duplicate()).putInt(0).flip();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> DomainCommandCodec.decodeDurable(corrupt))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

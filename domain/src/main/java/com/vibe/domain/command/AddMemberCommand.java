@@ -16,8 +16,22 @@ public record AddMemberCommand(
         String clientMessageId,
         UUID conversationId,
         String targetUserId,
-        MemberRole role
+        MemberRole role,
+        boolean strictRoleHierarchy
 ) implements DomainCommand {
+
+    public AddMemberCommand(UUID commandId, long timestamp, String callerUserId,
+                            String callerDeviceId, String clientMessageId,
+                            UUID conversationId, String targetUserId, MemberRole role) {
+        this(commandId, timestamp, callerUserId, callerDeviceId, clientMessageId,
+                conversationId, targetUserId, role, true);
+    }
+
+    /** Only historical durable decoding can retain the legacy policy. */
+    public AddMemberCommand forSubmission() {
+        return strictRoleHierarchy ? this : new AddMemberCommand(commandId, timestamp,
+                callerUserId, callerDeviceId, clientMessageId, conversationId, targetUserId, role);
+    }
 
     public AddMemberCommand {
         Objects.requireNonNull(commandId, "commandId must not be null");
@@ -63,6 +77,14 @@ public record AddMemberCommand(
     }
 
     public static AddMemberCommand decode(ByteBuffer src) {
+        return decodeBody(src, false);
+    }
+
+    static AddMemberCommand decodeDurable(ByteBuffer src) {
+        return decodeBody(src, true);
+    }
+
+    private static AddMemberCommand decodeBody(ByteBuffer src, boolean durable) {
         UUID commandId = PayloadCodecUtil.readUUID(src);
         long timestamp = src.getLong();
         String callerUserId = PayloadCodecUtil.readString(src);
@@ -71,9 +93,21 @@ public record AddMemberCommand(
         UUID conversationId = PayloadCodecUtil.readUUID(src);
         String targetUserId = PayloadCodecUtil.readString(src);
         MemberRole role = MemberRole.values()[src.get()];
+        // Public command bytes remain unchanged. The durable-only suffix is
+        // assigned by the persistence adapter, never by a network caller.
+        boolean strict = !durable;
+        if (durable && src.remaining() == Integer.BYTES) {
+            if (src.getInt() != DomainCommandCodec.MEMBER_ROLE_POLICY_V2) {
+                throw new IllegalArgumentException("Unknown durable role policy version");
+            }
+            strict = true;
+        }
+        if (src.hasRemaining()) {
+            throw new IllegalArgumentException("Unexpected membership command suffix");
+        }
         return new AddMemberCommand(
                 commandId, timestamp, callerUserId, callerDeviceId, clientMessageId,
-                conversationId, targetUserId, role
+                conversationId, targetUserId, role, strict
         );
     }
 }
