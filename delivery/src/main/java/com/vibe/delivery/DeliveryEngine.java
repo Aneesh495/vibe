@@ -2,13 +2,14 @@ package com.vibe.delivery;
 
 import com.vibe.domain.entity.Conversation;
 import com.vibe.domain.entity.ConversationMember;
-import com.vibe.domain.entity.Message;
 import com.vibe.domain.event.DomainEvent;
 import com.vibe.domain.event.MessageSentEvent;
 import com.vibe.domain.state.DomainStateMachine;
 import com.vibe.protocol.Frame;
 import com.vibe.protocol.FrameType;
 import com.vibe.protocol.payload.ConversationEventPayload;
+import com.vibe.protocol.payload.ContentSnapshotPayload;
+import com.vibe.protocol.payload.HandshakeAckPayload;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -163,36 +164,44 @@ public final class DeliveryEngine implements Closeable {
         Objects.requireNonNull(session, "session must not be null");
         if (knownReactionParents != null && knownReactionParents.size() > 100)
             throw new IllegalArgumentException("Too many reaction parents");
-        List<Message> messages = stateMachine.visibleMessages(conversationId, session.userId(), fromSeq,
-                knownReactionParents == null ? limit : Math.min(limit, 100));
+        boolean includeMutation = (session.connection().negotiatedCapabilities() &
+                HandshakeAckPayload.CAP_REPLAY_CONTENT) != 0;
+        var messages = stateMachine.visibleReplayMessages(conversationId, session.userId(), fromSeq,
+                knownReactionParents == null ? limit : Math.min(limit, 100), includeMutation);
         log.info("Replaying {} committed messages for conversation {} from seq {} to user {}",
                 messages.size(), conversationId, fromSeq, session.userId());
 
-        for (Message msg : messages) {
-            MessageSentEvent event = new MessageSentEvent(
-                    UUID.randomUUID(),
-                    conversationId,
-                    msg.seq(),
-                    msg.senderUserId(),
-                    msg.sentAt(),
-                    msg.messageId(),
-                    msg.clientMessageId(),
-                    msg.content(),
-                    msg.attachment(),
-                    msg.replyToMessageId()
-            );
-            Frame frame = toWireFrame(event);
+        for (var projection : messages) {
+            var event = projection.send();
+            Frame frame = toReplayFrame(projection);
             if (!session.tryEnqueue(frame, true, metrics)) {
                 session.close();
                 return;
             }
-            session.updateCursor(conversationId, msg.seq());
+            session.updateCursor(conversationId, event.seqNumber());
         }
         if (knownReactionParents != null) {
             var parents = new LinkedHashSet<>(knownReactionParents);
-            messages.forEach(m -> parents.add(m.messageId()));
+            messages.forEach(m -> parents.add(m.send().messageId()));
             replayReactionSnapshots(conversationId, session, parents);
         }
+    }
+
+    // A negotiated replay extension is part of the same frame as the send.
+    // It is never an independent delivery cursor or a second queued frame.
+    private static Frame toReplayFrame(DomainStateMachine.ReplayProjection projection) {
+        var event = projection.send();
+        var row = projection.mutation();
+        if (row == null) return toWireFrame(event);
+        var snapshot = new ContentSnapshotPayload(row.conversationId(), row.messageId(), row.sendSeq(),
+                row.mutationSeq(), row.watermark(), row.senderUserId(), row.mutationActorUserId(),
+                row.replyToMessageId(), row.editedAt(), row.deleted(), row.content()).encode();
+        var send = event.encodePayload();
+        ByteBuffer combined = ByteBuffer.allocate(send.remaining() + snapshot.remaining());
+        combined.put(send).put(snapshot);
+        var payload = new ConversationEventPayload(event.conversationId(), event.seqNumber(),
+                event.eventId(), event.eventType(), event.senderUserId(), event.timestamp(), combined.array());
+        return Frame.create(FrameType.CONVERSATION_EVENT, 0L, payload.encode());
     }
 
     public void replayReactionSnapshots(UUID conversationId, UserSession session,

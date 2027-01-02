@@ -651,6 +651,27 @@ public final class DomainStateMachine {
         return messagePage(convId, fromSeq, limit, conversation, userId);
     }
 
+    /** Immutable, authorized replay projection captured at one domain boundary. */
+    public record ReplayProjection(MessageSentEvent send, ContentSnapshot mutation) {}
+
+    public synchronized List<ReplayProjection> visibleReplayMessages(
+            UUID conversationId, String userId, long fromSeq, int limit, boolean includeMutation) {
+        var rows = new ArrayList<ReplayProjection>();
+        for (Message message : visibleMessages(conversationId, userId, fromSeq, limit)) {
+            var mutation = includeMutation
+                    ? contentSnapshot(conversationId, userId, message.messageId()).orElse(null)
+                    : null;
+            // Capture the send identity and current content together so a
+            // concurrent edit cannot mix incompatible bodies and versions.
+            var send = new MessageSentEvent(UUID.randomUUID(), conversationId, message.seq(),
+                    message.senderUserId(), message.sentAt(), message.messageId(),
+                    message.clientMessageId(), message.content(), message.attachment(),
+                    message.replyToMessageId());
+            rows.add(new ReplayProjection(send, mutation));
+        }
+        return rows;
+    }
+
     private List<Message> messagePage(UUID convId, long fromSeq, int limit,
                                       Conversation conversation, String userId) {
         NavigableMap<Long, Message> msgs = conversationMessages.get(convId);
