@@ -421,6 +421,16 @@ public final class DomainStateMachine {
             return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT, "Message ID already exists");
         }
 
+        // Establish original content identity before allocating a sequence.
+        // This must never be recomputed from an edited or deleted projection.
+        final String originalSendDigest;
+        try {
+            originalSendDigest = OriginalSendIdentity.digest(cmd);
+        } catch (IllegalArgumentException invalid) {
+            return CommandExecutionResult.failure(ErrorCode.DOMAIN_INVALID_INPUT,
+                    "Message cannot be encoded for original send identity");
+        }
+
         // Strictly monotonic sequence assignment within this conversation lane
         long assignedSeq = conv.nextSeq();
 
@@ -435,7 +445,7 @@ public final class DomainStateMachine {
                 0L,
                 false,
                 cmd.attachment(),
-                cmd.replyToMessageId()
+                cmd.replyToMessageId(), 0L, null, originalSendDigest
         );
 
         conversationMessages.computeIfAbsent(conv.conversationId(), k -> new ConcurrentSkipListMap<>())
@@ -660,7 +670,12 @@ public final class DomainStateMachine {
     }
 
     /** Immutable, authorized replay projection captured at one domain boundary. */
-    public record ReplayProjection(MessageSentEvent send, ContentSnapshot mutation) {}
+    public record ReplayProjection(MessageSentEvent send, ContentSnapshot mutation,
+                                   String originalSendDigest) {
+        public ReplayProjection(MessageSentEvent send, ContentSnapshot mutation) {
+            this(send, mutation, null);
+        }
+    }
 
     public synchronized List<ReplayProjection> visibleReplayMessages(
             UUID conversationId, String userId, long fromSeq, int limit, boolean includeMutation) {
@@ -675,7 +690,7 @@ public final class DomainStateMachine {
                     message.senderUserId(), message.sentAt(), message.messageId(),
                     message.clientMessageId(), message.content(), message.attachment(),
                     message.replyToMessageId());
-            rows.add(new ReplayProjection(send, mutation));
+            rows.add(new ReplayProjection(send, mutation, message.originalSendDigest()));
         }
         return rows;
     }
@@ -897,7 +912,7 @@ public final class DomainStateMachine {
                 Message msg = new Message(
                         m.messageId(), m.conversationId(), m.seq(), m.senderUserId(),
                         m.clientMessageId(), m.content(), m.sentAt(), m.editedAt(), m.deleted(), m.attachment(),
-                        m.replyToMessageId(), m.mutationSeq(), m.mutationActorUserId()
+                        m.replyToMessageId(), m.mutationSeq(), m.mutationActorUserId(), m.originalSendDigest()
                 );
                 if (m.reactions() != null) {
                     m.reactions().forEach((emoji, userList) -> {
