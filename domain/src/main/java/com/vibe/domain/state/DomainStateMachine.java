@@ -361,8 +361,19 @@ public final class DomainStateMachine {
         }
 
         boolean isSelf = cmd.callerUserId().equals(cmd.targetUserId());
-        if (!isSelf && !caller.role().canManage(conv.getMember(cmd.targetUserId()).role())) {
-            return CommandExecutionResult.failure(ErrorCode.AUTH_FORBIDDEN, "Insufficient privileges to remove member");
+        if (!isSelf) {
+            // An ordinary member is not permitted to remove anyone else,
+            // regardless of whether the requested target exists.
+            if (caller.role() == MemberRole.MEMBER) {
+                return CommandExecutionResult.failure(ErrorCode.AUTH_FORBIDDEN, "Insufficient privileges to remove member");
+            }
+            ConversationMember target = conv.getMember(cmd.targetUserId());
+            if (target == null) {
+                return CommandExecutionResult.failure(ErrorCode.DOMAIN_NOT_A_MEMBER, "Target is not a member");
+            }
+            if (!caller.role().canManage(target.role())) {
+                return CommandExecutionResult.failure(ErrorCode.AUTH_FORBIDDEN, "Insufficient privileges to remove member");
+            }
         }
 
         conv.removeMember(cmd.targetUserId());
