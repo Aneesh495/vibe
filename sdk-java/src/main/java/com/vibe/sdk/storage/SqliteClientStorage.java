@@ -5,6 +5,7 @@ import com.vibe.domain.command.SendMessageCommand;
 import com.vibe.domain.entity.ConversationType;
 import com.vibe.protocol.payload.CommandType;
 import com.vibe.protocol.payload.CommandResultPayload;
+import com.vibe.protocol.payload.ContentSnapshotPayload;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -370,47 +371,90 @@ public final class SqliteClientStorage implements AutoCloseable {
             throw new SQLException("Invalid authoritative message mutation");
         }
         transaction(() -> {
-            StoredMessage original = messageById(messageId).orElseThrow(
-                    () -> new SQLException("Mutation parent is not locally committed"));
-            if (!original.conversationId().equals(conversationId) || original.seqNumber() <= 0 ||
-                    mutationSeq <= original.seqNumber() ||
-                    (!deleted && !Objects.equals(original.senderId(), actorId))) {
-                throw new SQLException("Mutation parent or actor conflicts with committed send");
+            StoredMessage original = requireMutationParent(conversationId,messageId,mutationSeq,actorId,deleted);
+            applyPresentationMutation(original,mutationSeq,eventId.toString(),actorId,timestamp,deleted,content,true);
+        });
+    }
+
+    /** Known committed send with an authoritative reply envelope. Legacy rows
+     * without recorded reply identity cannot be silently certified. */
+    public synchronized boolean knowsContentParent(UUID conversation,UUID parent) throws SQLException {
+        return messageById(parent).filter(row -> row.conversationId().equals(conversation) &&
+                row.seqNumber()>0 && row.replyIdentityKnown()).isPresent();
+    }
+
+    /**
+     * Apply a selected, authenticated content snapshot without moving the
+     * cumulative delivery cursor. Its watermark is not a delivery receipt.
+     */
+    public synchronized void acceptContentSnapshot(ContentSnapshotPayload snapshot) throws SQLException {
+        Objects.requireNonNull(snapshot,"snapshot");
+        transaction(() -> {
+            var original=requireMutationParent(snapshot.conversationId(),snapshot.messageId(),
+                    snapshot.mutationSeq(),snapshot.mutationActorUserId(),snapshot.deleted());
+            if (original.seqNumber()!=snapshot.sendSeq() ||
+                    !original.senderId().equals(snapshot.senderUserId()) ||
+                    !original.replyIdentityKnown() ||
+                    !Objects.equals(original.replyToMessageId(),snapshot.replyToMessageId()))
+                throw new SQLException("Selected content snapshot conflicts with committed send identity");
+            // A snapshot contains no event UUID. Empty event_id is explicit
+            // absence; a later exact live event can attach its real UUID.
+            applyPresentationMutation(original,snapshot.mutationSeq(),"",snapshot.mutationActorUserId(),
+                    snapshot.editedAt(),snapshot.deleted(),snapshot.content(),false);
+        });
+    }
+
+    private StoredMessage requireMutationParent(UUID conversationId,UUID messageId,long seq,
+            String actor,boolean deleted) throws SQLException {
+        var original=messageById(messageId).orElseThrow(
+                () -> new SQLException("Mutation parent is not locally committed"));
+        if (!original.conversationId().equals(conversationId) || original.seqNumber()<=0 ||
+                seq<=original.seqNumber() || (!deleted && !Objects.equals(original.senderId(),actor)))
+            throw new SQLException("Mutation parent or actor conflicts with committed send");
+        return original;
+    }
+
+    private void applyPresentationMutation(StoredMessage original,long mutationSeq,String eventId,
+            String actorId,long timestamp,boolean deleted,String content,boolean advanceCursor) throws SQLException {
+        UUID conversationId=original.conversationId(),messageId=original.messageId();
+        try (PreparedStatement ps = connection.prepareStatement("""
+                SELECT 1 FROM messages WHERE conversation_id=? AND seq_number=?
+                UNION ALL
+                SELECT 1 FROM message_presentation p JOIN messages m ON m.message_id=p.message_id
+                WHERE m.conversation_id=? AND p.mutation_seq=? AND p.message_id<>? LIMIT 1
+                """)) {
+            ps.setString(1,conversationId.toString()); ps.setLong(2,mutationSeq);
+            ps.setString(3,conversationId.toString()); ps.setLong(4,mutationSeq);
+            ps.setString(5,messageId.toString());
+            try (ResultSet rs=ps.executeQuery()) {
+                if (rs.next()) throw new SQLException("Mutation conflicts with another committed event");
             }
-            try (PreparedStatement ps = connection.prepareStatement("""
-                    SELECT 1 FROM messages WHERE conversation_id=? AND seq_number=?
-                    UNION ALL
-                    SELECT 1 FROM message_presentation p JOIN messages m ON m.message_id=p.message_id
-                    WHERE m.conversation_id=? AND p.mutation_seq=? AND p.message_id<>? LIMIT 1
-                    """)) {
-                ps.setString(1,conversationId.toString()); ps.setLong(2,mutationSeq);
-                ps.setString(3,conversationId.toString()); ps.setLong(4,mutationSeq);
-                ps.setString(5,messageId.toString());
-                try (ResultSet rs=ps.executeQuery()) {
-                    if (rs.next()) throw new SQLException("Mutation conflicts with another committed event");
-                }
-            }
-            try (PreparedStatement ps = connection.prepareStatement(
-                    "SELECT * FROM message_presentation WHERE message_id=?")) {
-                ps.setString(1,messageId.toString());
-                try (ResultSet rs=ps.executeQuery()) {
-                    if (rs.next()) {
-                        long prior=rs.getLong("mutation_seq");
-                        if (mutationSeq < prior) return;
-                        if (mutationSeq == prior) {
-                            if (!eventId.toString().equals(rs.getString("event_id")) ||
-                                    !actorId.equals(rs.getString("actor_id")) ||
-                                    timestamp != rs.getLong("mutated_at") ||
-                                    deleted != (rs.getInt("deleted") == 1) ||
-                                    !content.equals(rs.getString("content")))
-                                throw new SQLException("Conflicting duplicate message mutation");
-                            return;
-                        }
-                        if (rs.getInt("deleted") == 1)
-                            throw new SQLException("Deleted message cannot accept a later mutation");
+        }
+        boolean stale=false;
+        String effectiveEvent=eventId;
+        try (PreparedStatement ps = connection.prepareStatement(
+                "SELECT * FROM message_presentation WHERE message_id=?")) {
+            ps.setString(1,messageId.toString());
+            try (ResultSet rs=ps.executeQuery()) {
+                if (rs.next()) {
+                    long prior=rs.getLong("mutation_seq");
+                    if (mutationSeq<prior) stale=true;
+                    else if (mutationSeq==prior) {
+                        String priorId=rs.getString("event_id");
+                        if ((!eventId.isEmpty() && !priorId.isEmpty() && !eventId.equals(priorId)) ||
+                                !actorId.equals(rs.getString("actor_id")) ||
+                                timestamp!=rs.getLong("mutated_at") ||
+                                deleted!=(rs.getInt("deleted")==1) ||
+                                !content.equals(rs.getString("content")))
+                            throw new SQLException("Conflicting duplicate message mutation");
+                        if (effectiveEvent.isEmpty()) effectiveEvent=priorId;
+                    } else if (rs.getInt("deleted")==1) {
+                        throw new SQLException("Deleted message cannot accept a later mutation");
                     }
                 }
             }
+        }
+        if (!stale) {
             try (PreparedStatement ps=connection.prepareStatement("""
                     INSERT INTO message_presentation(message_id,mutation_seq,event_id,actor_id,mutated_at,deleted,content)
                     VALUES(?,?,?,?,?,?,?)
@@ -419,12 +463,12 @@ public final class SqliteClientStorage implements AutoCloseable {
                       deleted=excluded.deleted, content=excluded.content
                     """)) {
                 ps.setString(1,messageId.toString()); ps.setLong(2,mutationSeq);
-                ps.setString(3,eventId.toString()); ps.setString(4,actorId);
+                ps.setString(3,effectiveEvent); ps.setString(4,actorId);
                 ps.setLong(5,timestamp); ps.setInt(6,deleted?1:0); ps.setString(7,content);
                 ps.executeUpdate();
             }
-            updateConversationLastSeq(conversationId,mutationSeq);
-        });
+        }
+        if (advanceCursor) updateConversationLastSeq(conversationId,mutationSeq);
     }
 
     private StoredMessage mapRenderedMessage(ResultSet rs) throws SQLException {

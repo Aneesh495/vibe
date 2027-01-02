@@ -77,6 +77,8 @@ public final class VibeClient implements AutoCloseable {
     private volatile LocalSession session;
     private volatile TransportConnection authenticatedConnection;
     private long authGeneration;
+    private int negotiatedCapabilities;
+    private final Set<Long> selectedContentRequests = ConcurrentHashMap.newKeySet();
     private boolean authenticationInFlight;
     private volatile int reconnectAttempts = 0;
 
@@ -163,6 +165,7 @@ public final class VibeClient implements AutoCloseable {
                         return;
                     }
                     connection = conn;
+                    negotiatedCapabilities = 0;
                     authenticatedConnection = null;
                     connecting.set(false);
                     reconnectAttempts = 0;
@@ -185,6 +188,8 @@ public final class VibeClient implements AutoCloseable {
                 synchronized (VibeClient.this) {
                     if (connection != conn) return;
                     connection = null;
+                    negotiatedCapabilities = 0;
+                    selectedContentRequests.clear();
                     authenticatedConnection = null;
                     authenticationInFlight = false;
                     authGeneration++;
@@ -228,17 +233,29 @@ public final class VibeClient implements AutoCloseable {
 
         TransportConnection owner = connection;
         long cid = nextCorrelationId();
-        HandshakePayload payload = new HandshakePayload(1, config.clientVersion(), config.deviceId(), 0);
+        int requested=HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT;
+        HandshakePayload payload = new HandshakePayload(1, config.clientVersion(), config.deviceId(), requested);
         Frame frame = Frame.create(FrameType.HANDSHAKE, cid, payload.encode());
         sendRequest(frame, cid).whenComplete((ack, error) -> {
-            if (error == null && ack.type() == FrameType.HANDSHAKE_ACK) {
-                log.info("Handshake ACK received from server");
-                // If we have an existing session token, try resuming session
-                synchronized (VibeClient.this) {
-                    if (connection == owner && session != null) resumeSession();
+            synchronized (VibeClient.this) {
+                if (connection!=owner) return;
+                if (error!=null || ack.type()!=FrameType.HANDSHAKE_ACK) {
+                    log.warn("Protocol handshake did not complete");
+                    owner.close();
+                    return;
                 }
-            } else if (error != null) {
-                log.warn("Handshake error: {}", error.getMessage());
+                try {
+                    var accepted=HandshakeAckPayload.decode(ack.payload().duplicate());
+                    if ((accepted.grantedCapabilities() & ~requested)!=0)
+                        throw new IllegalArgumentException("Unrequested handshake capabilities");
+                    negotiatedCapabilities=accepted.grantedCapabilities();
+                } catch (RuntimeException malformed) {
+                    log.warn("Invalid protocol handshake acknowledgement",malformed);
+                    owner.close();
+                    return;
+                }
+                log.info("Handshake ACK received from server");
+                if (session!=null) resumeSession();
             }
         });
     }
@@ -576,6 +593,57 @@ public final class VibeClient implements AutoCloseable {
         return new MessageSubmission(messageId, ticket.result());
     }
 
+
+    /**
+     * Refresh one already committed message using the server's negotiated
+     * selected-content capability. False means no authoritative snapshot
+     * is available; it never means the cached message was deleted.
+     * This query cannot advance or acknowledge a subscription cursor.
+     */
+    public synchronized CompletableFuture<Boolean> refreshMessageContent(UUID conversationId,UUID messageId) {
+        LocalSession active=activeSession();
+        TransportConnection owner=connection;
+        long generation=authGeneration;
+        if (active==null || owner==null || authenticatedConnection!=owner)
+            return CompletableFuture.failedFuture(new IOException("No authenticated content session"));
+        if ((negotiatedCapabilities & HandshakeAckPayload.CAP_SELECTED_CONTENT_SNAPSHOT)==0)
+            return CompletableFuture.failedFuture(new UnsupportedOperationException("Selected content snapshots not negotiated"));
+        try {
+            if (conversationId==null || messageId==null || !active.storage().knowsContentParent(conversationId,messageId))
+                return CompletableFuture.failedFuture(new IOException("Message has no verified local send and reply identity"));
+        } catch (SQLException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        long cid=nextCorrelationId();
+        var request=new ContentSnapshotRequestPayload(conversationId,messageId);
+        selectedContentRequests.add(cid);
+        return sendForSession(active,Frame.create(FrameType.CONTENT_SNAPSHOT_REQUEST,cid,request.encode()),cid)
+                .thenApply(response -> {
+                    synchronized (VibeClient.this) {
+                        if (connection!=owner || activeSession()!=active || authGeneration!=generation ||
+                                authenticatedConnection!=owner)
+                            throw new CompletionException(new IOException("Content snapshot session changed"));
+                        if (response.type()==FrameType.ERROR) {
+                            var error=ErrorPayload.decode(response.payload().duplicate());
+                            if (error.resolveErrorCode()==com.vibe.protocol.ErrorCode.DOMAIN_MESSAGE_NOT_FOUND)
+                                return false;
+                            throw new CompletionException(new IOException("Selected content rejected: "+error.resolveErrorCode()));
+                        }
+                        if (response.type()!=FrameType.CONTENT_SNAPSHOT_RESULT)
+                            throw new CompletionException(new IOException("Unexpected content snapshot response"));
+                        try {
+                            var snapshot=ContentSnapshotPayload.decode(response.payload().duplicate());
+                            if (!snapshot.conversationId().equals(conversationId) || !snapshot.messageId().equals(messageId))
+                                throw new IOException("Content snapshot response identity mismatch");
+                            active.storage().acceptContentSnapshot(snapshot);
+                            return true;
+                        } catch (SQLException | IOException | RuntimeException problem) {
+                            throw new CompletionException(problem);
+                        }
+                    }
+                }).whenComplete((result,failure) -> selectedContentRequests.remove(cid));
+    }
+
     public CompletableFuture<CommandResultPayload> addReaction(UUID conversationId, UUID messageId, String emoji) {
         LocalSession active = requireOnlineSession();
         String clientMsgId = "r-" + UUID.randomUUID();
@@ -757,6 +825,7 @@ public final class VibeClient implements AutoCloseable {
 
     private synchronized void onFrameReceived(TransportConnection conn, Frame frame) {
         if (connection != conn) return;
+        boolean selectedContent = selectedContentRequests.remove(frame.correlationId());
         CompletableFuture<Frame> pending = pendingRequests.remove(frame.correlationId());
         if (pending != null) {
             pending.complete(frame);
@@ -773,6 +842,7 @@ public final class VibeClient implements AutoCloseable {
             }
             case HEARTBEAT -> log.trace("Received server heartbeat");
             case ERROR -> {
+                if (selectedContent && pending != null) break;
                 ErrorPayload err = ErrorPayload.decode(frame.payload().duplicate());
                 log.warn("Server sent error frame: {} - {}", err.errorCode(), err.message());
                 for (VibeClientListener l : listeners) {

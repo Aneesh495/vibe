@@ -597,4 +597,40 @@ class SqliteClientStorageTest {
         assertThatThrownBy(() -> storage.acceptIncomingMessage(authoritative.withReplyIdentity(parent)))
                 .isInstanceOf(SQLException.class);
     }
+
+    @Test
+    void selectedSnapshotVersionsNeverBecomeDeliveryCursors() throws Exception {
+        UUID conv=UUID.randomUUID(), id=UUID.randomUUID(), parent=UUID.randomUUID();
+        storage.saveConversation(new StoredConversation(conv,ConversationType.GROUP,"fixture",1L,0L,0));
+        storage.acceptIncomingMessage(new StoredMessage(id,conv,"sender",7L,"original",1L,
+                MessageDeliveryStatus.DELIVERED,null,null,0L).withReplyIdentity(parent));
+        var edit=new com.vibe.protocol.payload.ContentSnapshotPayload(conv,id,7L,12L,99L,"sender","sender",
+                parent,2L,false,"selected edit");
+        assertThat(storage.knowsContentParent(conv,id)).isTrue();
+        storage.acceptContentSnapshot(edit);
+        assertThat(storage.getMessages(conv,10,0).getFirst().content()).isEqualTo("selected edit");
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(7L);
+        var forged=new com.vibe.protocol.payload.ContentSnapshotPayload(conv,id,7L,12L,99L,"sender","sender",
+                UUID.randomUUID(),2L,false,"selected edit");
+        assertThatThrownBy(() -> storage.acceptContentSnapshot(forged)).isInstanceOf(SQLException.class);
+        var conflicting=new com.vibe.protocol.payload.ContentSnapshotPayload(conv,id,7L,12L,99L,"sender","sender",
+                parent,2L,false,"conflict");
+        assertThatThrownBy(() -> storage.acceptContentSnapshot(conflicting)).isInstanceOf(SQLException.class);
+        storage.acceptIncomingMutation(conv,id,8L,UUID.randomUUID(),"sender",1L,false,"stale live edit");
+        assertThat(storage.getMessages(conv,10,0).getFirst().content()).isEqualTo("selected edit");
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(8L);
+        UUID actualEvent=UUID.randomUUID();
+        storage.acceptIncomingMutation(conv,id,12L,actualEvent,"sender",2L,false,"selected edit");
+        storage.acceptContentSnapshot(edit);
+        assertThatThrownBy(() -> storage.acceptIncomingMutation(conv,id,12L,UUID.randomUUID(),"sender",2L,false,"selected edit"))
+                .isInstanceOf(SQLException.class);
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(12L);
+        var deletion=new com.vibe.protocol.payload.ContentSnapshotPayload(conv,id,7L,13L,99L,"sender","owner",
+                parent,3L,true,"");
+        storage.acceptContentSnapshot(deletion);
+        storage.acceptContentSnapshot(edit);
+        assertThat(storage.getMessages(conv,10,0).getFirst().content()).isEqualTo("[Message deleted]");
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isEqualTo(12L);
+        assertThat(storage.getMessages(conv,10,0).getFirst().replyToMessageId()).isEqualTo(parent);
+    }
 }
