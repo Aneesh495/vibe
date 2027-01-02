@@ -782,45 +782,57 @@ public final class VibeClient implements AutoCloseable {
     }
 
     private void handleConversationEvent(Frame frame, LocalSession active) {
+        final ConversationEventPayload event;
         try {
-            ConversationEventPayload event = ConversationEventPayload.decode(frame.payload().duplicate());
-
-            // If message sent event, decode clean text content and attachment metadata
+            ByteBuffer envelope = frame.payload().duplicate();
+            event = ConversationEventPayload.decode(envelope);
+            if (envelope.hasRemaining()) throw new IOException("Unexpected conversation event suffix");
             if (event.eventType() == ConversationEventPayload.EVENT_MESSAGE_SENT) {
-                try {
-                    MessageSentEvent mse = MessageSentEvent.decode(
-                            event.eventId(), event.conversationId(), event.seqNumber(),
-                            event.senderUserId(), event.timestamp(), ByteBuffer.wrap(event.payload())
-                    );
-                    UUID attId = mse.attachment() != null ? mse.attachment().attachmentId() : null;
-                    String attName = mse.attachment() != null ? mse.attachment().fileName() : null;
-                    long attSize = mse.attachment() != null ? mse.attachment().sizeBytes() : 0L;
-
-                    active.storage().saveMessage(new StoredMessage(
-                            mse.messageId(),
-                            event.conversationId(),
-                            event.senderUserId(),
-                            event.seqNumber(),
-                            mse.content(),
-                            event.timestamp(),
-                            MessageDeliveryStatus.DELIVERED,
-                            attId, attName, attSize
-                    ));
-                    active.storage().updateConversationLastSeq(event.conversationId(), event.seqNumber());
-                } catch (Exception e) {
-                    log.warn("Failed to decode MessageSentEvent payload: {}", e.getMessage());
+                ByteBuffer body = ByteBuffer.wrap(event.payload());
+                MessageSentEvent mse = MessageSentEvent.decode(
+                        event.eventId(), event.conversationId(), event.seqNumber(),
+                        event.senderUserId(), event.timestamp(), body
+                );
+                if (body.hasRemaining()) throw new IOException("Unnegotiated message event suffix");
+                // Canonical payload validation also rejects invalid flag bytes.
+                // Old servers may omit the final absent-reply flag.
+                ByteBuffer canonical = mse.encodePayload();
+                ByteBuffer original = ByteBuffer.wrap(event.payload());
+                if (mse.replyToMessageId() == null && canonical.remaining() == original.remaining()+1) {
+                    canonical.limit(canonical.limit()-1);
                 }
-            }
+                if (!canonical.equals(original)) throw new IOException("Malformed message event body");
+                UUID attId = mse.attachment() != null ? mse.attachment().attachmentId() : null;
+                String attName = mse.attachment() != null ? mse.attachment().fileName() : null;
+                long attSize = mse.attachment() != null ? mse.attachment().sizeBytes() : 0L;
 
-            // Send delivery acknowledgment back to server
-            AcknowledgePayload ack = AcknowledgePayload.delivered(event.conversationId(), event.seqNumber());
-            sendFrameForSession(active, Frame.create(FrameType.ACKNOWLEDGE, nextCorrelationId(), ack.encode()));
-
-            for (VibeClientListener l : listeners) {
-                l.onMessageReceived(event);
+                active.storage().acceptIncomingMessage(new StoredMessage(
+                        mse.messageId(), event.conversationId(), event.senderUserId(),
+                        event.seqNumber(), mse.content(), event.timestamp(), MessageDeliveryStatus.DELIVERED,
+                        attId, attName, attSize
+                ));
             }
-        } catch (Exception e) {
-            log.error("Error processing conversation event: {}", e.getMessage(), e);
+        } catch (Exception failure) {
+            // A later event must not advance the cumulative cursor past a
+            // failed local write. Invalidate this delivery epoch before closing
+            // the socket. Reauthentication resubscribes from committed storage.
+            log.warn("Conversation event not locally committed; reconnecting: {}", failure.getMessage());
+            TransportConnection owner = authenticatedConnection;
+            if (activeSession() == active && connection == owner && owner != null) {
+                authenticatedConnection = null;
+                owner.close();
+            }
+            return;
+        }
+
+        AcknowledgePayload ack = AcknowledgePayload.delivered(event.conversationId(), event.seqNumber());
+        sendFrameForSession(active, Frame.create(FrameType.ACKNOWLEDGE, nextCorrelationId(), ack.encode()));
+        for (VibeClientListener listener : listeners) {
+            try {
+                listener.onMessageReceived(event);
+            } catch (RuntimeException failure) {
+                log.warn("Conversation event listener failed after acceptance", failure);
+            }
         }
     }
 
