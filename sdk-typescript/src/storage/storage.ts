@@ -469,13 +469,31 @@ export class VibeClientStorage {
   // An equal watermark is a valid receipt for already-known availability,
   // not permission to replace actors or to resurrect stale state.
   public hasReactionSnapshotAt(conversationId: string, messageId: string,
-      watermark: bigint, complete: boolean): boolean {
+      watermark: bigint, complete: boolean, actors: [string,string][] = []): boolean {
     const parent = this.messages.get(conversationId)?.find(row=>row.messageId===messageId);
     if (!parent || parent.seqNumber<=0n || watermark<parent.seqNumber) return false;
     const key = JSON.stringify([conversationId,messageId]);
-    return complete
-      ? !parent.reactionsUnavailable && this.reactionWatermarks.get(key)===watermark
-      : !!parent.reactionsUnavailable && this.unavailableReactionWatermarks.get(key)===watermark;
+    if (!complete) return !!parent.reactionsUnavailable && this.unavailableReactionWatermarks.get(key)===watermark;
+    if (parent.reactionsUnavailable || this.reactionWatermarks.get(key)!==watermark) return false;
+
+    // The equal watermark may be repeated, but contradictory older
+    // actors cannot certify success. More recent live mutations take precedence.
+    const current=new Map(Object.entries(parent.reactions??{}).map(([emoji,users])=>[emoji,new Set(users)]));
+    const desired=new Map<string,Set<string>>();
+    for (const [emoji,user] of actors) {
+      if (!desired.has(emoji)) desired.set(emoji,new Set());
+      desired.get(emoji)!.add(user);
+    }
+    for (const emoji of new Set([...current.keys(),...desired.keys()])) {
+      const before=current.get(emoji)??new Set<string>();
+      const after=desired.get(emoji)??new Set<string>();
+      for (const user of new Set([...before,...after])) {
+        const version=this.reactionVersions.get(JSON.stringify([conversationId,messageId,emoji,user]));
+        if (version && version.seq>watermark) continue;
+        if (before.has(user)!==after.has(user)) return false;
+      }
+    }
+    return true;
   }
 
   public getMessages(conversationId: string): StoredMessage[] { return this.messages.get(conversationId) || []; }

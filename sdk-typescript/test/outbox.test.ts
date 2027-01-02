@@ -1335,6 +1335,10 @@ test('selected older parent refresh requires a negotiated capability and never r
   const same=h.sdk.refreshReactions(conversation,reactionMessage);
   receive.call(h.sdk,reactionSnapshotFrame(150n,[[reactionEmoji,'bob']],false,false,sent.at(-1)!.header.correlationId));
   assert.equal(await same,'complete');
+  const conflicting=h.sdk.refreshReactions(conversation,reactionMessage);
+  receive.call(h.sdk,reactionSnapshotFrame(150n,[],false,false,sent.at(-1)!.header.correlationId));
+  await assert.rejects(conflicting,/Stale/);
+  assert.deepEqual(h.sdk.storage.getMessages(conversation).find(m=>m.messageId===reactionMessage)?.reactions?.[reactionEmoji],['bob']);
   const wrong=h.sdk.refreshReactions(conversation,reactionMessage);
   receive.call(h.sdk,reactionSnapshotFrame(151n,[],false,false,sent.at(-1)!.header.correlationId,
     'ffffffff-ffff-4fff-8fff-ffffffffffff'));

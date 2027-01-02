@@ -657,7 +657,7 @@ export class VibeClient {
     const before=this.storage.getMessages(event.conversationId)
       .find(row=>row.messageId===body.messageId)?.reactions ?? {};
     if (!this.storage.applyReactionSnapshot(event.conversationId,body.messageId,event.seqNumber,body.actors)) {
-      if (this.storage.hasReactionSnapshotAt(event.conversationId,body.messageId,event.seqNumber,true)) return 'complete';
+      if (this.storage.hasReactionSnapshotAt(event.conversationId,body.messageId,event.seqNumber,true,body.actors)) return 'complete';
       throw new Error('Stale reaction snapshot');
     }
     const after=this.storage.getMessages(event.conversationId)
@@ -681,7 +681,7 @@ export class VibeClient {
       clearTimeout(refresh.timer);
       this.selectedRefreshes.delete(cid);
       try {
-        if (!this.authReady || refresh.generation!==this.authGeneration || refresh.storage!==this.activeStorage ||
+        if (!this.authReady || !this.transport.isOpen() || refresh.generation!==this.authGeneration || refresh.storage!==this.activeStorage ||
             frame.header.type!==FrameType.CONVERSATION_EVENT) throw new Error('Reaction refresh was not confirmed');
         const event=decodeConversationEvent(frame.payload);
         if (event.eventType!==EventType.REACTION_SNAPSHOT || event.conversationId!==refresh.conversationId)
