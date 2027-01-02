@@ -561,4 +561,40 @@ class SqliteClientStorageTest {
         assertThat(tombstone.attachmentName()).isNull();
         assertThat(tombstone.attachmentSize()).isZero();
     }
+
+    @Test
+    void replyIdentityIsImmutableAcrossOutboxReceiptAndPresentation() throws Exception {
+        UUID conv=UUID.randomUUID(), parent=UUID.randomUUID(), id=UUID.randomUUID();
+        storage.saveConversation(new StoredConversation(conv,ConversationType.GROUP,"fixture",1L,0L,0));
+        var send=new SendMessageCommand(UUID.randomUUID(),2L,"sender","device","reply-outbox",id,conv,"reply",null,parent);
+        var item=outbox(send);
+        storage.persistPendingMessage(pending(send),item);
+        var row=storage.getMessages(conv,10,0).getFirst();
+        assertThat(row.replyIdentityKnown()).isTrue();
+        assertThat(row.replyToMessageId()).isEqualTo(parent);
+        var delivery=new StoredMessage(id,conv,"sender",7L,"reply",2L,MessageDeliveryStatus.DELIVERED,null,null,0L);
+        assertThatThrownBy(() -> storage.acceptIncomingMessage(delivery.withReplyIdentity(UUID.randomUUID())))
+                .isInstanceOf(SQLException.class);
+        assertThat(storage.getConversation(conv).orElseThrow().lastSeq()).isZero();
+        storage.acceptIncomingMessage(delivery.withReplyIdentity(parent));
+        storage.acceptIncomingMutation(conv,id,8L,UUID.randomUUID(),"sender",3L,false,"edited reply");
+        assertThat(storage.settleQueuedMessage(item,CommandResultPayload.success(7L,2L,
+                id.toString().getBytes(StandardCharsets.UTF_8)))).isTrue();
+        assertThat(storage.getMessages(conv,10,0).getFirst().replyToMessageId()).isEqualTo(parent);
+        assertThat(storage.getMessages(conv,10,0).getFirst().content()).isEqualTo("edited reply");
+        assertThat(storage.getPendingOutbox()).isEmpty();
+
+        UUID legacy=UUID.randomUUID();
+        var unknown=new StoredMessage(legacy,conv,"sender",9L,"legacy",4L,MessageDeliveryStatus.READ,null,null,0L);
+        storage.saveMessage(unknown);
+        assertThat(storage.getMessages(conv,10,0).getFirst().replyIdentityKnown()).isFalse();
+        var authoritative=new StoredMessage(legacy,conv,"sender",9L,"legacy",4L,MessageDeliveryStatus.DELIVERED,null,null,0L);
+        storage.acceptIncomingMessage(authoritative.withReplyIdentity(null));
+        var repaired=storage.getMessages(conv,10,0).getFirst();
+        assertThat(repaired.replyIdentityKnown()).isTrue();
+        assertThat(repaired.replyToMessageId()).isNull();
+        assertThat(repaired.status()).isEqualTo(MessageDeliveryStatus.READ);
+        assertThatThrownBy(() -> storage.acceptIncomingMessage(authoritative.withReplyIdentity(parent)))
+                .isInstanceOf(SQLException.class);
+    }
 }

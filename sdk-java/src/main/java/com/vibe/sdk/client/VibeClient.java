@@ -562,7 +562,7 @@ public final class VibeClient implements AutoCloseable {
                     attachment != null ? attachment.attachmentId() : null,
                     attachment != null ? attachment.fileName() : null,
                     attachment != null ? attachment.sizeBytes() : 0
-            ), item);
+            ).withReplyIdentity(cmd.replyToMessageId()), item);
         } catch (SQLException | RuntimeException e) {
             outboxProcessor.discard(ticket, e);
             log.error("Failed to persist message to SQLite outbox: {}", e.getMessage(), e);
@@ -812,7 +812,7 @@ public final class VibeClient implements AutoCloseable {
                         mse.messageId(), event.conversationId(), event.senderUserId(),
                         event.seqNumber(), mse.content(), event.timestamp(), MessageDeliveryStatus.DELIVERED,
                         attId, attName, attSize
-                ));
+                ).withReplyIdentity(mse.replyToMessageId()));
             } else if (event.eventType() == ConversationEventPayload.EVENT_MESSAGE_EDITED) {
                 ByteBuffer body = ByteBuffer.wrap(event.payload());
                 var edit = MessageEditedEvent.decode(event.eventId(),event.conversationId(),event.seqNumber(),
