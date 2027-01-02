@@ -1,5 +1,7 @@
 package com.vibe.domain.entity;
 
+import com.vibe.domain.command.OriginalSendIdentity;
+
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -23,6 +25,8 @@ public final class Message {
     private final Map<String, Set<String>> reactions = new ConcurrentHashMap<>();
     private AttachmentInfo attachment;
     private final UUID replyToMessageId;
+    // Null is genuinely unknown: never infer original content from a legacy snapshot.
+    private final String originalSendDigest;
 
     public Message(
             UUID messageId,
@@ -71,6 +75,14 @@ public final class Message {
             long mutationSeq,
             String mutationActorUserId
     ) {
+        this(messageId, conversationId, seq, senderUserId, clientMessageId, content, sentAt,
+                editedAt, deleted, attachment, replyToMessageId, mutationSeq, mutationActorUserId, null);
+    }
+
+    public Message(UUID messageId, UUID conversationId, long seq, String senderUserId,
+                   String clientMessageId, String content, long sentAt, long editedAt,
+                   boolean deleted, AttachmentInfo attachment, UUID replyToMessageId,
+                   long mutationSeq, String mutationActorUserId, String originalSendDigest) {
         this.messageId = Objects.requireNonNull(messageId, "messageId must not be null");
         this.conversationId = Objects.requireNonNull(conversationId, "conversationId must not be null");
         this.seq = seq;
@@ -82,10 +94,15 @@ public final class Message {
         this.deleted = deleted;
         this.attachment = attachment;
         this.replyToMessageId = replyToMessageId;
+        this.originalSendDigest = OriginalSendIdentity.isCanonical(originalSendDigest) ? originalSendDigest : null;
         if (mutationSeq > seq && mutationActorUserId != null && !mutationActorUserId.isBlank()) {
             this.mutationSeq = mutationSeq;
             this.mutationActorUserId = mutationActorUserId;
         }
+    }
+
+    public String originalSendDigest() {
+        return originalSendDigest;
     }
 
     public UUID replyToMessageId() {
@@ -203,7 +220,7 @@ public final class Message {
         return new MessageSnapshot(
                 messageId, conversationId, seq, senderUserId, clientMessageId,
                 content, sentAt, editedAt, deleted, attachment, copiedReactions, replyToMessageId,
-                mutationSeq, mutationActorUserId
+                mutationSeq, mutationActorUserId, originalSendDigest
         );
     }
 
@@ -221,8 +238,18 @@ public final class Message {
             Map<String, List<String>> reactions,
             UUID replyToMessageId,
             long mutationSeq,
-            String mutationActorUserId
+            String mutationActorUserId,
+            String originalSendDigest
     ) {
+        public MessageSnapshot(UUID messageId, UUID conversationId, long seq, String senderUserId,
+                               String clientMessageId, String content, long sentAt, long editedAt,
+                               boolean deleted, AttachmentInfo attachment,
+                               Map<String, List<String>> reactions, UUID replyToMessageId,
+                               long mutationSeq, String mutationActorUserId) {
+            this(messageId, conversationId, seq, senderUserId, clientMessageId, content, sentAt,
+                    editedAt, deleted, attachment, reactions, replyToMessageId, mutationSeq, mutationActorUserId, null);
+        }
+
         public MessageSnapshot(
                 UUID messageId,
                 UUID conversationId,

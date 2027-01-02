@@ -828,6 +828,10 @@ class DomainStateMachineTest {
         var editedRow = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(edited))
                 .path("messages").get(1);
         assertThat(editedRow.path("originalSendDigest").asText()).isEqualTo(expected);
+        var replay = edited.visibleReplayMessages(conv, "user-reply", 1L, 20, true).get(1);
+        assertThat(replay.originalSendDigest()).isEqualTo(expected);
+        assertThat(replay.send().content()).isEqualTo("changed");
+        assertThat(replay.mutation().mutationSeq()).isEqualTo(3);
         assertThat(edited.apply(new DeleteMessageCommand(UUID.randomUUID(), 13L,
                 "user-reply", "device", "delete-orig", message, conv)).assignedSeq()).isEqualTo(4);
         var deleted = mapper.readTree(com.vibe.domain.state.SnapshotCodec.serialize(edited));
@@ -853,12 +857,44 @@ class DomainStateMachineTest {
         assertThat(legacyRows.get(0).path("originalSendDigest").isNull()).isTrue();
         assertThat(legacyRows.get(1).path("originalSendDigest").isNull()).isTrue();
         assertThat(legacyRows.get(1).path("deleted").asBoolean()).isTrue();
+        assertThat(legacy.visibleReplayMessages(conv, "user-reply", 1L, 20, true))
+                .allSatisfy(row -> assertThat(row.originalSendDigest()).isNull());
     }
 
     private static void writeDigestText(java.io.DataOutputStream out, String value) throws java.io.IOException {
         byte[] encoded = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         out.writeShort(encoded.length);
         out.write(encoded);
+    }
+
+    @Test
+    void originalSendDigestBindsSemanticFieldsNotRetryMetadata() {
+        UUID conversation = UUID.randomUUID(), parent = UUID.randomUUID(), attachmentId = UUID.randomUUID();
+        var attachment = new com.vibe.domain.entity.AttachmentInfo(attachmentId, "file", "text/plain", 15, -1, true);
+        SendMessageCommand base = new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first",
+                "client", UUID.randomUUID(), conversation, "Aa", attachment, parent);
+        var equivalent = new SendMessageCommand(UUID.randomUUID(), 999L, "sender", "second",
+                "client", UUID.randomUUID(), conversation, "Aa", attachment, parent);
+        String identity = OriginalSendIdentity.digest(base);
+        assertThat(OriginalSendIdentity.isCanonical(identity)).isTrue();
+        assertThat(OriginalSendIdentity.digest(equivalent)).isEqualTo(identity);
+        var changedAttachment = new com.vibe.domain.entity.AttachmentInfo(attachmentId, "file", "text/plain", 16, -1, true);
+        var changedMime = new com.vibe.domain.entity.AttachmentInfo(attachmentId, "file", "text/html", 15, -1, true);
+        var changedCRC = new com.vibe.domain.entity.AttachmentInfo(attachmentId, "file", "text/plain", 15, -2, true);
+        var changedComplete = new com.vibe.domain.entity.AttachmentInfo(attachmentId, "file", "text/plain", 15, -1, false);
+        for (var variant : List.of(
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "client", UUID.randomUUID(), conversation, "BB", attachment, parent),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "other", "first", "client", UUID.randomUUID(), conversation, "Aa", attachment, parent),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "other", UUID.randomUUID(), conversation, "Aa", attachment, parent),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "client", UUID.randomUUID(), UUID.randomUUID(), "Aa", attachment, parent),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "client", UUID.randomUUID(), conversation, "Aa", attachment, null),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "client", UUID.randomUUID(), conversation, "Aa", null, parent),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "client", UUID.randomUUID(), conversation, "Aa", changedAttachment, parent),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "client", UUID.randomUUID(), conversation, "Aa", changedMime, parent),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "client", UUID.randomUUID(), conversation, "Aa", changedCRC, parent),
+                new SendMessageCommand(UUID.randomUUID(), 1L, "sender", "first", "client", UUID.randomUUID(), conversation, "Aa", changedComplete, parent))) {
+            assertThat(OriginalSendIdentity.digest(variant)).isNotEqualTo(identity);
+        }
     }
 
 }

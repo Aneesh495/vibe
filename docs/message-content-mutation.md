@@ -76,3 +76,50 @@ A session or conversation change invalidates the UI completion, preventing an
 older selection from repopulating or relabeling the current chat. This is
 explicit recovery for known messages, not automatic reconciliation of an
 entire history, unseen messages, or every reconnect.
+
+
+## Original send body identity
+
+The authoritative message retains a versioned `originalSendDigest` for a
+newly committed send. It is computed once from the original send command,
+before reserving the conversation sequence, and is never recomputed from
+mutable presentation text or attachments. It remains unchanged across an
+edit, an owner deletion, a reaction and a snapshot rebuild. The replay
+projection carries this identity separately from its current content and
+mutation record. No wire capability or client behavior changes in this
+storage increment.
+
+The v1 digest is lowercase hexadecimal SHA-256 of the following byte stream,
+prefixed in storage with `v1:`:
+
+1. ASCII `vibe-original-send-v1` followed by one zero byte.
+2. Canonical SEND_MESSAGE domain command body (big endian, type 0x0030),
+   with command UUID, timestamp and proposed message UUID set to zero,
+   and the device ID empty. The sender, client message ID, conversation UUID,
+   content, complete original attachment descriptor and reply parent are
+   retained. Strings use an unsigned two-byte UTF-8 byte length, and optional
+   attachment/reply flags are one byte followed by the same canonical fields
+   as the committed command.
+
+Assigned message UUID and send sequence remain separate authoritative
+identity checks. The digest excludes device and retry metadata because
+a replayed parent has no original device binding; this is not the existing
+device-scoped idempotency fingerprint and does not replace its checks.
+An unchanged digest cannot authenticate an untrusted peer or prove secure
+deletion. It is a comparison digest, not encryption or a signature; small
+content domains may be guessable. Retaining it avoids retaining original
+plaintext solely to compare a later receipt.
+
+A missing or malformed historical digest is unknown, including apparently
+unmodified legacy rows: old snapshots may not prove the original attachment
+or mutation history. Restoration preserves valid recorded digests but never
+fabricates them from current text or a tombstone. No claim is made that
+unseen replay, outbox reconciliation, cursor pagination or client storage
+migration is complete. Those require a separately negotiated versioned
+wire format and authenticated per-message validation.
+
+Native tests independently encode the digest input bytes, use non-ASCII
+content and an attachment plus a reply, verify the unchanged identity across
+edit/delete and JSON round trips, and strip or malform historical digest
+fields. Additional controls distinguish semantic fields from retry metadata
+and verify that legacy replay exposes unknown rather than a fabricated digest.
